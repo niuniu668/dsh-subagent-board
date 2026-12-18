@@ -120,6 +120,12 @@ dsh-subagent-board/
   docs/DESIGN.md                     设计与实现说明
 ```
 
+## 收录声明 / Listing statement
+
+本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
+
+This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repository and display its plugin information.
+
 ## License
 
 [MIT](./LICENSE)
