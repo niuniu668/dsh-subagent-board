@@ -1,0 +1,12 @@
+node_modules/
+*.log
+*.tgz
+*.bak
+*.bak-*
+.DS_Store
+Thumbs.db
+coverage/
+.env
+.env.*
+tmp/
+_collab/

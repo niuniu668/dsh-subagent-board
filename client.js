@@ -1,0 +1,2515 @@
+window.__ModuleLoader__.load({
+  id: '@local/dsh-subagent-board',
+  factory(require) {
+    'use strict';
+
+    const React = require('react');
+    const {
+      createElement: h,
+      useState,
+      useEffect,
+      useRef,
+      useCallback,
+      useMemo,
+    } = React;
+
+    const NS = 'subagent-board';
+    const SLOT_NAME = 'conversation.view';
+    const SLOT_ID = 'subagent-board';
+    const SLOT_ORDER = 30;
+    const AUTO_REFRESH_MS = 90000;
+    const AGY_POLL_MS = 1750;
+    const AGY_SYNC_TIMEOUT_MS = 33000;
+    const PROVIDER_ORDER = ['agy', 'codex', 'wb'];
+    const QUOTA_ORDER = ['opencode-go', 'agy', 'codex', 'workbuddy'];
+
+    const ENDPOINTS = {
+      state: '/plugins/subagent-board/state',
+      prefs: '/plugins/subagent-board/prefs',
+      refresh: '/plugins/subagent-board/refresh',
+      agySync: '/plugins/agy-link/pool/refresh-quota',
+    };
+
+    const DICTS = {
+      zh: {
+        'board.title': '子代理面板',
+        'board.tab': '子代理',
+        'board.subtitle': '管理子代理的默认模型与推理档位，查看各平台额度。',
+        'board.short': '子代理',
+        'board.expand': '展开子代理面板',
+        'board.collapse': '收起子代理面板',
+        'board.updatedAt': '更新于 {time}',
+        'board.loading': '正在加载子代理与额度信息…',
+        'board.loadError': '加载失败：{message}',
+        'board.retry': '重试',
+        'board.refresh': '刷新额度',
+        'board.refreshing': '刷新中…',
+        'board.emptyOptions': '正在等待模型目录…',
+        'prefs.title': '默认子代理配置',
+        'prefs.modelLabel': '{provider} 模型',
+        'prefs.effortLabel': '{provider} 思考档位',
+        'prefs.save': '保存更改',
+        'prefs.saving': '保存中…',
+        'prefs.reset': '还原',
+        'prefs.unsaved': '有未保存的更改',
+        'prefs.dirtyBadge': '已修改',
+        'prefs.saved': '已保存偏好设置',
+        'prefs.savedCodexBackup': '已保存（Codex 已备份至 {backup}）',
+        'prefs.saveError': '保存失败：{message}',
+        'prefs.codexReadError': 'Codex 全局配置读取异常：{message}',
+        'note.agy': '通过系统提示词注入 agy_ask 默认参数（当前对话覆盖除外）。',
+        'note.codex': '全局生效，保存变更前自动备份 ~/.codex/config.toml。',
+        'note.wb': '通过系统提示词注入 WorkBuddy 子代理默认参数。',
+        'quota.title': '各平台额度',
+        'agy.asOf': '数据截至 {time}',
+        'agy.unknown': '采样时间未知',
+        'agy.stale': '数据可能已过期',
+        'agy.age': '约 {minutes} 分钟前',
+        'agy.sync': '同步 agy 额度',
+        'agy.syncAll': '同步 agy 全部账号',
+        'agy.syncing': '同步中…',
+        'agy.updated': '已收到新采样',
+        'agy.timeout': '同步超时，尚未收到新采样',
+        'agy.failed': '同步失败，请稍后重试',
+        'agy.auth': '同步未授权，请在已登录的 DSH 中重试',
+        'agy.unavailable': '未找到 agy-link 同步接口',
+        'quota.used': '已用 {pct}%',
+        'quota.remaining': '剩余 {pct}%',
+        'quota.compact.used': '已用 {pct}%',
+        'quota.compact.remaining': '剩余 {pct}%',
+        'quota.compact.staleTag': '陈旧',
+        'quota.window.5h': '5 小时',
+        'quota.window.rolling': '5 小时',
+        'quota.window.primary': '5 小时',
+        'quota.window.week': '本周',
+        'quota.window.weekly': '本周',
+        'quota.window.month': '本月',
+        'quota.window.monthly': '本月',
+        'quota.window.7d': '7 天',
+        'quota.window.secondary': '7 天',
+        'quota.resetsAt': '重置 {time}',
+        'quota.lastSuccess': '上次成功 {time}',
+        'quota.stale': '缓存/陈旧',
+        'quota.errorTag': '异常',
+        'quota.empty': '暂无额度数据',
+        'quota.creditsUnit': '积分',
+        'quota.unavailable': '额度暂不可用',
+        'quota.summary.loading': '额度加载中…',
+        'quota.summary.error': '额度读取失败',
+        'provider.opencode-go': 'OpenCode Go',
+        'provider.agy': 'agy',
+        'provider.codex': 'Codex',
+        'provider.workbuddy': 'WorkBuddy',
+      },
+      en: {
+        'board.title': 'Subagent board',
+        'board.tab': 'Subagents',
+        'board.subtitle': 'Manage default subagent models and reasoning effort, and view provider quotas.',
+        'board.short': 'Subagents',
+        'board.expand': 'Expand subagent board',
+        'board.collapse': 'Collapse subagent board',
+        'board.updatedAt': 'Updated {time}',
+        'board.loading': 'Loading subagent settings and quotas…',
+        'board.loadError': 'Failed to load: {message}',
+        'board.retry': 'Retry',
+        'board.refresh': 'Refresh',
+        'board.refreshing': 'Refreshing…',
+        'board.emptyOptions': 'Waiting for model catalog…',
+        'prefs.title': 'Default Subagent Preferences',
+        'prefs.modelLabel': '{provider} model',
+        'prefs.effortLabel': '{provider} reasoning effort',
+        'prefs.save': 'Save changes',
+        'prefs.saving': 'Saving…',
+        'prefs.reset': 'Reset',
+        'prefs.unsaved': 'Unsaved changes',
+        'prefs.dirtyBadge': 'modified',
+        'prefs.saved': 'Preferences saved',
+        'prefs.savedCodexBackup': 'Saved (Codex config backed up to {backup})',
+        'prefs.saveError': 'Save failed: {message}',
+        'prefs.codexReadError': 'Codex global config error: {message}',
+        'note.agy': 'Injected into system prompt for agy_ask unless overridden.',
+        'note.codex': 'Applies globally; auto-backs up ~/.codex/config.toml.',
+        'note.wb': 'Injected into system prompt for WorkBuddy subagent calls.',
+        'quota.title': 'Provider Quotas',
+        'agy.asOf': 'Data as of {time}',
+        'agy.unknown': 'Sample time unknown',
+        'agy.stale': 'Stale',
+        'agy.age': '{minutes} min old',
+        'agy.sync': 'Sync agy quota',
+        'agy.syncAll': 'Sync all agy accounts',
+        'agy.syncing': 'Syncing…',
+        'agy.updated': 'New sample received',
+        'agy.timeout': 'Sync timed out waiting for a new sample',
+        'agy.failed': 'Sync failed. Try again later.',
+        'agy.auth': 'Sync unauthorized. Sign in to DSH and retry.',
+        'agy.unavailable': 'agy-link sync endpoint unavailable',
+        'quota.used': '{pct}% used',
+        'quota.remaining': '{pct}% left',
+        'quota.compact.used': '{pct}% used',
+        'quota.compact.remaining': '{pct}% left',
+        'quota.compact.staleTag': 'stale',
+        'quota.window.5h': '5h',
+        'quota.window.rolling': '5h',
+        'quota.window.primary': '5h',
+        'quota.window.week': 'week',
+        'quota.window.weekly': 'week',
+        'quota.window.month': 'month',
+        'quota.window.monthly': 'month',
+        'quota.window.7d': '7d',
+        'quota.window.secondary': '7d',
+        'quota.resetsAt': 'Resets {time}',
+        'quota.lastSuccess': 'Last ok {time}',
+        'quota.stale': 'Stale',
+        'quota.errorTag': 'Error',
+        'quota.empty': 'No quota data',
+        'quota.creditsUnit': 'credits',
+        'quota.unavailable': 'Quota unavailable',
+        'quota.summary.loading': 'Loading quotas…',
+        'quota.summary.error': 'Quota error',
+        'provider.opencode-go': 'OpenCode Go',
+        'provider.agy': 'agy',
+        'provider.codex': 'Codex',
+        'provider.workbuddy': 'WorkBuddy',
+      },
+    };
+
+    const STYLES = `
+.sb-root,
+.sb-root * {
+  box-sizing: border-box;
+}
+
+.sb-root {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  font-family: inherit;
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.sb-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 5px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.sb-strip:hover {
+  border-color: var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2);
+}
+
+.sb-strip:focus-visible,
+.sb-btn:focus-visible,
+.sb-select:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary);
+  outline-offset: 1px;
+}
+
+.sb-strip-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 280px;
+}
+
+.sb-strip-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sb-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 210px;
+  min-width: 0;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sb-chip-dirty {
+  border-color: var(--dsw-alias-state-warn-primary);
+  color: var(--dsw-alias-label-primary);
+}
+
+.sb-chip-name {
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+  flex-shrink: 0;
+}
+
+.sb-chip-val {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sb-strip-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+  margin-left: auto;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+}
+
+.sb-qpill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.sb-qpill-err {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.sb-qpill-warn {
+  color: var(--dsw-alias-state-warn-primary);
+}
+
+.sb-qpill-ok {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.sb-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dsw-alias-label-secondary);
+  transition: transform 140ms ease;
+  flex-shrink: 0;
+}
+
+.sb-chevron-open {
+  transform: rotate(180deg);
+}
+
+.sb-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+}
+
+.sb-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+
+.sb-header-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sb-header-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+}
+
+.sb-header-time {
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.sb-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.sb-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sb-btn:hover:not(:disabled) {
+  background: var(--dsw-alias-bg-overlay);
+}
+
+.sb-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.sb-btn-primary {
+  border-color: var(--dsw-alias-brand-primary);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, var(--dsw-alias-bg-layer-1));
+  color: var(--dsw-alias-label-primary);
+}
+
+.sb-btn-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 28%, var(--dsw-alias-bg-layer-1));
+}
+
+.sb-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sb-section-title {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.sb-prefs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sb-pref-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+  min-width: 0;
+}
+
+.sb-pref-item-dirty {
+  border-color: var(--dsw-alias-state-warn-primary);
+}
+
+.sb-pref-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sb-pref-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 78px;
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.sb-pref-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.sb-select {
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.sb-select-model {
+  flex: 2 1 170px;
+}
+
+.sb-select-effort {
+  flex: 1 1 95px;
+}
+
+.sb-select option {
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+}
+
+.sb-pref-note {
+  margin: 0;
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+}
+
+.sb-pref-note-warn {
+  color: var(--dsw-alias-state-warn-primary);
+}
+
+.sb-prefs-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sb-prefs-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+}
+
+.sb-prefs-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.sb-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.sb-badge-warn {
+  border-color: var(--dsw-alias-state-warn-primary);
+  color: var(--dsw-alias-state-warn-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent);
+}
+
+.sb-badge-err {
+  border-color: var(--dsw-alias-state-error-primary);
+  color: var(--dsw-alias-state-error-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent);
+}
+
+.sb-badge-ok {
+  border-color: var(--dsw-alias-state-success-primary);
+  color: var(--dsw-alias-state-success-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 12%, transparent);
+}
+
+.sb-badge-idle {
+  border-color: var(--dsw-alias-border-l2);
+  color: var(--dsw-alias-label-secondary);
+  background: var(--dsw-alias-bg-layer-2);
+}
+
+.sb-msg-ok {
+  color: var(--dsw-alias-state-success-primary);
+}
+
+.sb-msg-err {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.sb-msg-warn {
+  color: var(--dsw-alias-state-warn-primary);
+}
+
+.sb-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+  font-size: 12px;
+}
+
+.sb-banner-err {
+  border-color: var(--dsw-alias-state-error-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, var(--dsw-alias-bg-layer-1));
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.sb-quota-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.sb-qcard {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.sb-qcard-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.sb-qcard-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.sb-qcard-tags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.sb-qcard-error {
+  font-size: 11px;
+  color: var(--dsw-alias-state-error-primary);
+  overflow-wrap: anywhere;
+}
+
+.sb-qcard-meta {
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.sb-agy-source {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 6px;
+}
+
+.sb-agy-source .sb-badge {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.sb-win-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sb-win-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.sb-win-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  min-width: 0;
+}
+
+.sb-win-name {
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+  white-space: nowrap;
+}
+
+.sb-win-stats {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  color: var(--dsw-alias-label-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sb-win-pct {
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+}
+
+.sb-bar-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-overlay);
+  overflow: hidden;
+}
+
+.sb-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 180ms ease;
+}
+
+.sb-bar-ok {
+  background: var(--dsw-alias-brand-primary);
+}
+
+.sb-bar-good {
+  background: var(--dsw-alias-state-success-primary);
+}
+
+.sb-bar-warn {
+  background: var(--dsw-alias-state-warn-primary);
+}
+
+.sb-bar-err {
+  background: var(--dsw-alias-state-error-primary);
+}
+
+.sb-acct-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--dsw-alias-border-l1);
+  min-width: 0;
+}
+
+.sb-acct-block:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.sb-acct-name {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sb-credits-box {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 0;
+}
+
+.sb-credits-num {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--dsw-alias-label-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.sb-credits-unit {
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+@media (max-width: 719px) {
+  .sb-strip {
+    padding: 6px 8px;
+  }
+  .sb-strip-right {
+    margin-left: 0;
+    width: 100%;
+  }
+  .sb-card {
+    padding: 10px;
+  }
+  .sb-pref-label {
+    min-width: 100%;
+  }
+  .sb-quota-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.sb-page {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  padding: 16px 20px 32px;
+  background: var(--dsw-alias-bg-base);
+}
+.sb-page-inner {
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
+}
+.sb-page .sb-card {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  gap: 16px;
+}
+.sb-page-heading {
+  align-items: flex-start;
+  gap: 6px 12px;
+}
+.sb-page-title-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.sb-page .sb-header-title {
+  margin: 0;
+  font-size: 18px;
+  line-height: 1.35;
+}
+.sb-page-subtitle {
+  margin: 0;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
+}
+@media (max-width: 719px) {
+  .sb-page {
+    padding: 12px 12px 24px;
+  }
+}
+`;
+
+    function clampPercent(val) {
+      const n = Number(val);
+      if (!Number.isFinite(n)) return 0;
+      return Math.max(0, Math.min(100, Math.round(n)));
+    }
+
+    function pad2(n) {
+      return String(n).padStart(2, '0');
+    }
+
+    function formatTimeShort(isoOrMs, now = new Date()) {
+      if (isoOrMs === null || isoOrMs === undefined || isoOrMs === '') return '';
+      const d = new Date(isoOrMs);
+      if (Number.isNaN(d.getTime())) return '';
+      const sameDay =
+        d.getFullYear() === now.getFullYear() &&
+        d.getMonth() === now.getMonth() &&
+        d.getDate() === now.getDate();
+      const hhmm = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+      if (sameDay) return hhmm;
+      const year = d.getFullYear() === now.getFullYear() ? '' : d.getFullYear() + '-';
+      return year + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + hhmm;
+    }
+
+    function agySourceText(sample, tr, now = Date.now()) {
+      const time = formatTimeShort(sample.dataUpdatedAt, new Date(now));
+      const label = time ? tr('agy.asOf', { time }) : tr('agy.unknown');
+      if (!time) return { label, warning: tr('agy.stale') };
+      const minutes = Math.max(0, Math.round((now - Date.parse(sample.dataUpdatedAt)) / 60000));
+      const warning = sample.dataStale ? tr('agy.stale') + ' · ' + tr('agy.age', { minutes }) : '';
+      return { label, warning };
+    }
+
+    function formatTimeSec(isoOrMs) {
+      if (isoOrMs === null || isoOrMs === undefined || isoOrMs === '') return '';
+      const d = new Date(isoOrMs);
+      if (Number.isNaN(d.getTime())) return '';
+      return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+    }
+
+    function formatTemplate(str, vars) {
+      if (!vars || typeof str !== 'string') return str;
+      return str.replace(/\{(\w+)\}/g, (match, key) =>
+        Object.prototype.hasOwnProperty.call(vars, key) && vars[key] !== undefined && vars[key] !== null
+          ? String(vars[key])
+          : match
+      );
+    }
+
+    function detectLang(locale) {
+      let raw = '';
+      try {
+        if (locale) {
+          if (typeof locale.getLocale === 'function') {
+            const v = locale.getLocale();
+            raw = typeof v === 'string' ? v : (v && (v.id || v.locale || v.lang)) || '';
+          }
+          if (!raw && typeof locale.getSnapshot === 'function') {
+            const snap = locale.getSnapshot();
+            if (snap) {
+              const v = snap.current ?? snap.locale ?? snap.activeLocale ?? snap.id ?? snap.lang;
+              raw = typeof v === 'string' ? v : (v && (v.id || v.locale)) || '';
+            }
+          }
+          if (!raw && typeof locale.current === 'string') {
+            raw = locale.current;
+          }
+        }
+      } catch {}
+      if (!raw && typeof document !== 'undefined' && document.documentElement) {
+        raw = document.documentElement.lang || '';
+      }
+      if (!raw && typeof navigator !== 'undefined') {
+        raw = navigator.language || '';
+      }
+      const normalized = String(raw || '').trim().toLowerCase();
+      if (!normalized) return 'zh';
+      if (normalized.startsWith('zh')) return 'zh';
+      return 'en';
+    }
+
+    function registerLocaleDictionaries(ctx) {
+      const locale = ctx && ctx.locale;
+      if (!locale || typeof locale.register !== 'function') return undefined;
+      const registerOnce = () => {
+        const disposers = [];
+        try {
+          const d = locale.register(NS, { zh: DICTS.zh, en: DICTS.en });
+          if (typeof d === 'function') disposers.push(d);
+        } catch (err) {
+          const msg = String((err && err.message) || err);
+          if (!/already/i.test(msg)) {
+            try {
+              const d1 = locale.register(NS, 'zh', DICTS.zh);
+              if (typeof d1 === 'function') disposers.push(d1);
+            } catch {}
+            try {
+              const d2 = locale.register(NS, 'en', DICTS.en);
+              if (typeof d2 === 'function') disposers.push(d2);
+            } catch {}
+          }
+        }
+        return () => {
+          for (const dispose of disposers) {
+            try {
+              dispose();
+            } catch {}
+          }
+        };
+      };
+
+      if (typeof ctx.effect === 'function') {
+        try {
+          return ctx.effect(registerOnce, 'subagent-board: locale dictionaries');
+        } catch {
+          return registerOnce();
+        }
+      }
+      return registerOnce();
+    }
+
+    function createTranslator(locale) {
+      let bound = null;
+      try {
+        if (locale && typeof locale.bind === 'function') {
+          bound = locale.bind(NS);
+        }
+      } catch {
+        bound = null;
+      }
+
+      return function tr(key, vars) {
+        if (typeof bound === 'function') {
+          try {
+            const res = bound(key, vars);
+            if (
+              typeof res === 'string' &&
+              res.length > 0 &&
+              res !== key &&
+              res !== NS + '.' + key &&
+              res !== NS + ':' + key
+            ) {
+              return formatTemplate(res, vars);
+            }
+          } catch {}
+        }
+        const lang = detectLang(locale);
+        const dict = DICTS[lang] || DICTS.en;
+        const raw = Object.prototype.hasOwnProperty.call(dict, key)
+          ? dict[key]
+          : Object.prototype.hasOwnProperty.call(DICTS.en, key)
+          ? DICTS.en[key]
+          : key;
+        return formatTemplate(raw, vars);
+      };
+    }
+
+    function extractErrorMessage(json, status) {
+      if (json && typeof json === 'object') {
+        if (json.error && typeof json.error === 'object' && typeof json.error.message === 'string') {
+          return json.error.message;
+        }
+        if (typeof json.error === 'string' && json.error) {
+          return json.error;
+        }
+        if (typeof json.message === 'string' && json.message) {
+          return json.message;
+        }
+      }
+      return status ? 'HTTP ' + status : 'Request failed';
+    }
+
+    function extractErrorCode(json) {
+      if (json && typeof json === 'object') {
+        if (json.error && typeof json.error === 'object' && typeof json.error.code === 'string') {
+          return json.error.code;
+        }
+        if (typeof json.code === 'string' && json.code) {
+          return json.code;
+        }
+      }
+      return '';
+    }
+
+    function createHttpError(message, status, code) {
+      const err = new Error(message || (status ? 'HTTP ' + status : 'Request failed'));
+      if (typeof status === 'number') err.status = status;
+      if (code) err.code = code;
+      return err;
+    }
+
+    function isConflictError(err) {
+      if (!err || typeof err !== 'object') return false;
+      return err.status === 409 || err.code === 'PREFS_CONFLICT' || err.code === 'CODEX_CONFIG_CONFLICT';
+    }
+
+    async function fetchJson(url, options) {
+      const res = await fetch(url, {
+        credentials: 'same-origin',
+        ...options,
+      });
+      let json = null;
+      if (typeof res.text === 'function') {
+        const text = await res.text();
+        if (res.ok) {
+          const trimmed = String(text || '').trim();
+          if (!trimmed) {
+            throw createHttpError('Invalid JSON response from server', res.status, 'INVALID_JSON');
+          }
+          try {
+            json = JSON.parse(trimmed);
+          } catch {
+            throw createHttpError('Invalid JSON response from server', res.status, 'INVALID_JSON');
+          }
+          if (!json || typeof json !== 'object' || Array.isArray(json)) {
+            throw createHttpError('Invalid response payload', res.status, 'INVALID_PAYLOAD');
+          }
+        } else {
+          try {
+            const trimmed = String(text || '').trim();
+            json = trimmed ? JSON.parse(trimmed) : null;
+          } catch {
+            json = null;
+          }
+        }
+      } else if (typeof res.json === 'function') {
+        try {
+          json = await res.json();
+        } catch (err) {
+          if (err && err.name === 'AbortError') throw err;
+          if (res.ok) {
+            throw createHttpError('Invalid JSON response from server', res.status, 'INVALID_JSON');
+          }
+          json = null;
+        }
+        if (res.ok && (!json || typeof json !== 'object' || Array.isArray(json))) {
+          throw createHttpError('Invalid response payload', res.status, 'INVALID_PAYLOAD');
+        }
+      } else if (res.ok) {
+        throw createHttpError('Invalid JSON response from server', res.status, 'INVALID_JSON');
+      }
+
+      if (!res.ok) {
+        throw createHttpError(extractErrorMessage(json, res.status), res.status, extractErrorCode(json));
+      }
+      if (json && typeof json === 'object' && json.ok === false) {
+        throw createHttpError(extractErrorMessage(json, res.status), res.status, extractErrorCode(json));
+      }
+      return json;
+    }
+
+    function getProviderKeys(options, prefs) {
+      const fromOpts = options && options.providers ? Object.keys(options.providers) : [];
+      const fromPrefs = prefs && typeof prefs === 'object' ? Object.keys(prefs) : [];
+      const all = Array.from(new Set([...PROVIDER_ORDER, ...fromOpts, ...fromPrefs]));
+      return all.filter((id) => (options && options.providers && options.providers[id]) || (prefs && prefs[id]));
+    }
+
+    function getModelEntry(options, providerId, modelId) {
+      const opt = options && options.providers ? options.providers[providerId] : null;
+      if (!opt || !Array.isArray(opt.models) || typeof modelId !== 'string') return null;
+      return opt.models.find((m) => m && m.id === modelId) || null;
+    }
+
+    function getEffortsForModel(options, providerId, modelId) {
+      const opt = options && options.providers ? options.providers[providerId] : null;
+      if (!opt) return [];
+      const modelEntry = getModelEntry(options, providerId, modelId);
+      if (modelEntry && Array.isArray(modelEntry.efforts) && modelEntry.efforts.length > 0) {
+        return modelEntry.efforts;
+      }
+      return Array.isArray(opt.efforts) ? opt.efforts : [];
+    }
+
+    function getDefaultEffortForModel(options, providerId, modelId) {
+      const opt = options && options.providers ? options.providers[providerId] : null;
+      if (!opt) return '';
+      const allowed = getEffortsForModel(options, providerId, modelId);
+      const modelEntry = getModelEntry(options, providerId, modelId);
+      if (modelEntry && typeof modelEntry.defaultEffort === 'string' && allowed.includes(modelEntry.defaultEffort)) {
+        return modelEntry.defaultEffort;
+      }
+      const provDef = opt.defaultPrefs && typeof opt.defaultPrefs.effort === 'string' ? opt.defaultPrefs.effort : '';
+      if (provDef && allowed.includes(provDef)) {
+        return provDef;
+      }
+      return typeof allowed[0] === 'string' ? allowed[0] : '';
+    }
+
+    function normalizeDraftPrefs(prefs, options) {
+      const out = {};
+      const keys = getProviderKeys(options, prefs);
+      const list = keys.length > 0 ? keys : PROVIDER_ORDER;
+      for (const id of list) {
+        const opt = options && options.providers ? options.providers[id] : null;
+        const src = prefs && prefs[id] ? prefs[id] : null;
+        const defModel =
+          (opt && opt.defaultPrefs && opt.defaultPrefs.model) ||
+          (opt && Array.isArray(opt.models) && opt.models[0] && opt.models[0].id) ||
+          '';
+        const model = (src && typeof src.model === 'string' && src.model) || defModel;
+        const allowedEfforts = getEffortsForModel(options, id, model);
+        const rawEffort = src && typeof src.effort === 'string' ? src.effort : '';
+        let effort = rawEffort;
+        if (allowedEfforts.length > 0) {
+          if (!effort || !allowedEfforts.includes(effort)) {
+            effort = getDefaultEffortForModel(options, id, model);
+          }
+        } else if (!effort) {
+          effort =
+            (opt && opt.defaultPrefs && opt.defaultPrefs.effort) ||
+            (opt && Array.isArray(opt.efforts) && opt.efforts[0]) ||
+            '';
+        }
+        out[id] = { model, effort };
+      }
+      return out;
+    }
+
+    function cloneProviderPref(pref) {
+      if (!pref || typeof pref !== 'object') return { model: '', effort: '' };
+      return {
+        model: typeof pref.model === 'string' ? pref.model : '',
+        effort: typeof pref.effort === 'string' ? pref.effort : '',
+      };
+    }
+
+    function clonePrefs(prefs) {
+      const out = {};
+      if (!prefs || typeof prefs !== 'object') return out;
+      for (const key of Object.keys(prefs)) {
+        out[key] = cloneProviderPref(prefs[key]);
+      }
+      return out;
+    }
+
+    function sameProviderPref(a, b) {
+      const pa = a || {};
+      const pb = b || {};
+      return (pa.model || '') === (pb.model || '') && (pa.effort || '') === (pb.effort || '');
+    }
+
+    function prefsDiffer(a, b, keys) {
+      const list = keys && keys.length ? keys : PROVIDER_ORDER;
+      for (const id of list) {
+        if (!sameProviderPref(a && a[id], b && b[id])) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function isValidPrefsPayload(prefs, requiredKeys, options) {
+      if (!prefs || typeof prefs !== 'object' || Array.isArray(prefs)) return false;
+      const keys = requiredKeys && requiredKeys.length ? requiredKeys : PROVIDER_ORDER;
+      for (const id of keys) {
+        const entry = prefs[id];
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+        if (typeof entry.model !== 'string' || !entry.model) return false;
+        if (typeof entry.effort !== 'string' || !entry.effort) return false;
+        const opt = options && options.providers ? options.providers[id] : null;
+        if (opt) {
+          if (Array.isArray(opt.models) && opt.models.length > 0 && !opt.models.some((m) => m && m.id === entry.model)) {
+            return false;
+          }
+          const allowedEfforts = getEffortsForModel(options, id, entry.model);
+          if (allowedEfforts.length > 0 && !allowedEfforts.includes(entry.effort)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+
+    function isValidQuotaSnapshot(quota) {
+      return Boolean(quota && typeof quota === 'object' && !Array.isArray(quota) && Array.isArray(quota.items));
+    }
+
+    function hasCompleteCatalogState(sd) {
+      return Boolean(
+        sd &&
+          typeof sd === 'object' &&
+          sd.options &&
+          typeof sd.options === 'object' &&
+          sd.options.providers &&
+          typeof sd.options.providers === 'object' &&
+          sd.prefs &&
+          typeof sd.prefs === 'object'
+      );
+    }
+
+    function isValidCodexDiskValue(codexInfo, options) {
+      if (!codexInfo || typeof codexInfo !== 'object' || codexInfo.error) return false;
+      if (typeof codexInfo.model !== 'string' || !codexInfo.model) return false;
+      if (typeof codexInfo.effort !== 'string' || !codexInfo.effort) return false;
+      const codexOpts = options && options.providers && options.providers.codex;
+      if (!codexOpts) return false;
+      const models = Array.isArray(codexOpts.models) ? codexOpts.models : [];
+      const efforts = getEffortsForModel(options, 'codex', codexInfo.model);
+      return models.some((m) => m && m.id === codexInfo.model) && efforts.includes(codexInfo.effort);
+    }
+
+    function resolveEffectiveServerSaved(rawPrefs, codexInfo, options) {
+      const serverSaved = normalizeDraftPrefs(rawPrefs, options);
+      if (isValidCodexDiskValue(codexInfo, options)) {
+        serverSaved.codex = {
+          model: codexInfo.model,
+          effort: codexInfo.effort,
+        };
+      }
+      return serverSaved;
+    }
+
+    function createEmptyPrefsState() {
+      return {
+        savedPrefs: null,
+        draft: null,
+        localEdits: {},
+        editBase: {},
+      };
+    }
+
+    function reconcilePrefsOnServerState(prevState, rawPrefs, codexInfo, options) {
+      const serverSaved = resolveEffectiveServerSaved(rawPrefs, codexInfo, options);
+      const prev = prevState || createEmptyPrefsState();
+      const keys = getProviderKeys(options, serverSaved);
+      const wasDirty = Boolean(
+        prev.savedPrefs && prev.draft && prefsDiffer(prev.savedPrefs, prev.draft, keys)
+      );
+
+      if (!wasDirty || !prev.savedPrefs || !prev.draft) {
+        return {
+          savedPrefs: clonePrefs(serverSaved),
+          draft: clonePrefs(serverSaved),
+          localEdits: {},
+          editBase: {},
+        };
+      }
+
+      const prevLocalEdits = prev.localEdits || {};
+      const prevEditBase = prev.editBase || {};
+      const nextDraft = clonePrefs(serverSaved);
+      const nextLocalEdits = {};
+      const nextEditBase = {};
+
+      const allKeys = Array.from(new Set([...keys, ...Object.keys(prevLocalEdits)]));
+      for (const id of allKeys) {
+        if (!prevLocalEdits[id]) {
+          if (serverSaved[id]) {
+            nextDraft[id] = cloneProviderPref(serverSaved[id]);
+          }
+          continue;
+        }
+        let localDraftVal = prev.draft[id] ? cloneProviderPref(prev.draft[id]) : null;
+        const serverVal = serverSaved[id];
+        if (localDraftVal && options && options.providers && options.providers[id]) {
+          const allowedEfforts = getEffortsForModel(options, id, localDraftVal.model);
+          if (allowedEfforts.length > 0 && !allowedEfforts.includes(localDraftVal.effort)) {
+            localDraftVal.effort = getDefaultEffortForModel(options, id, localDraftVal.model);
+          }
+        }
+        if (localDraftVal && serverVal && sameProviderPref(localDraftVal, serverVal)) {
+          nextDraft[id] = cloneProviderPref(serverVal);
+        } else {
+          nextDraft[id] = cloneProviderPref(localDraftVal || serverVal);
+          nextLocalEdits[id] = true;
+          nextEditBase[id] = cloneProviderPref(prevEditBase[id] || prev.savedPrefs[id] || serverVal);
+        }
+      }
+
+      return {
+        savedPrefs: clonePrefs(serverSaved),
+        draft: nextDraft,
+        localEdits: nextLocalEdits,
+        editBase: nextEditBase,
+      };
+    }
+
+    function applyLocalFieldEdit(prevState, providerId, field, value, options) {
+      const prev = prevState || createEmptyPrefsState();
+      const prevSaved = prev.savedPrefs || {};
+      const nextDraft = clonePrefs(prev.draft || prevSaved);
+      const nextLocalEdits = { ...(prev.localEdits || {}) };
+      const nextEditBase = clonePrefs(prev.editBase || {});
+
+      if (!nextLocalEdits[providerId]) {
+        nextEditBase[providerId] = cloneProviderPref(prevSaved[providerId] || nextDraft[providerId]);
+        nextLocalEdits[providerId] = true;
+      }
+
+      const updated = cloneProviderPref(nextDraft[providerId]);
+      if (field === 'model') {
+        updated.model = value;
+        if (options && options.providers && options.providers[providerId]) {
+          const allowed = getEffortsForModel(options, providerId, value);
+          if (allowed.length > 0 && !allowed.includes(updated.effort)) {
+            updated.effort = getDefaultEffortForModel(options, providerId, value);
+          }
+        }
+      } else if (field === 'effort') {
+        if (options && options.providers && options.providers[providerId]) {
+          const allowed = getEffortsForModel(options, providerId, updated.model);
+          if (allowed.length > 0 && !allowed.includes(value)) {
+            if (!allowed.includes(updated.effort)) {
+              updated.effort = getDefaultEffortForModel(options, providerId, updated.model);
+            }
+          } else {
+            updated.effort = value;
+          }
+        } else {
+          updated.effort = value;
+        }
+      } else {
+        updated[field] = value;
+      }
+
+      nextDraft[providerId] = updated;
+
+      if (prevSaved[providerId] && sameProviderPref(nextDraft[providerId], prevSaved[providerId])) {
+        delete nextLocalEdits[providerId];
+        delete nextEditBase[providerId];
+      }
+
+      return {
+        savedPrefs: prev.savedPrefs,
+        draft: nextDraft,
+        localEdits: nextLocalEdits,
+        editBase: nextEditBase,
+      };
+    }
+
+    function resetDraftToSaved(prevState) {
+      const prev = prevState || createEmptyPrefsState();
+      if (!prev.savedPrefs) return prev;
+      return {
+        savedPrefs: prev.savedPrefs,
+        draft: clonePrefs(prev.savedPrefs),
+        localEdits: {},
+        editBase: {},
+      };
+    }
+
+    function applySaveSuccess(rawPrefs, codexInfo, options) {
+      const nextSaved = resolveEffectiveServerSaved(rawPrefs, codexInfo, options);
+      return {
+        savedPrefs: clonePrefs(nextSaved),
+        draft: clonePrefs(nextSaved),
+        localEdits: {},
+        editBase: {},
+      };
+    }
+
+    function buildSaveRequestPayload(prefsState, keys) {
+      const state = prefsState || createEmptyPrefsState();
+      const draft = state.draft || {};
+      const savedPrefs = state.savedPrefs || {};
+      const localEdits = state.localEdits || {};
+      const editBase = state.editBase || {};
+      const list = keys && keys.length ? keys : PROVIDER_ORDER;
+
+      const prefsOut = {};
+      const baseOut = {};
+      for (const id of list) {
+        prefsOut[id] = cloneProviderPref(draft[id] || savedPrefs[id]);
+        baseOut[id] = localEdits[id]
+          ? cloneProviderPref(editBase[id] || savedPrefs[id] || draft[id])
+          : cloneProviderPref(savedPrefs[id] || draft[id]);
+      }
+      return { prefs: prefsOut, base: baseOut };
+    }
+
+    function findModelLabel(options, providerId, modelId) {
+      if (!modelId) return '—';
+      const opt = options && options.providers && options.providers[providerId];
+      if (opt && Array.isArray(opt.models)) {
+        const found = opt.models.find((m) => m && m.id === modelId);
+        if (found && found.label) return found.label;
+      }
+      return modelId;
+    }
+
+    function normalizeQuotaItems(quota) {
+      const items = quota && Array.isArray(quota.items) ? quota.items : [];
+      const byId = new Map();
+      for (const it of items) {
+        if (it && it.id) byId.set(it.id, it);
+      }
+      const ordered = [];
+      for (const id of QUOTA_ORDER) {
+        if (byId.has(id)) {
+          ordered.push(byId.get(id));
+          byId.delete(id);
+        }
+      }
+      for (const rest of byId.values()) {
+        ordered.push(rest);
+      }
+      return ordered;
+    }
+
+    function extractQuotaSnapshot(payload) {
+      if (!payload || typeof payload !== 'object') return null;
+      if (payload.quota && typeof payload.quota === 'object') return payload.quota;
+      if (payload.snapshot && typeof payload.snapshot === 'object') return payload.snapshot;
+      if (Array.isArray(payload.items)) return payload;
+      return null;
+    }
+
+    function waitForAgyPoll(signal) {
+      return new Promise((resolve, reject) => {
+        signal.throwIfAborted();
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, AGY_POLL_MS);
+        function onAbort() {
+          clearTimeout(timer);
+          reject(signal.reason);
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+
+    // Only the browser can authenticate to agy-link. The returned pool is a
+    // pre-refresh snapshot. Never render it or pass it to the board Host.
+    async function syncAgyQuota(target, controller) {
+      const { signal } = controller;
+      const before = Date.parse(target.dataUpdatedAt);
+      const startedAt = Date.now();
+      const post = (url, body) => fetchJson(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(body),
+        signal,
+      });
+      const deadline = setTimeout(() => controller.abort('timeout'), AGY_SYNC_TIMEOUT_MS);
+      try {
+        signal.throwIfAborted();
+        const accepted = await post(ENDPOINTS.agySync, target.id ? { id: target.id } : {});
+        signal.throwIfAborted();
+        if (accepted.ok !== true || accepted.pending !== true) return { status: 'failed' };
+        for (;;) {
+          await waitForAgyPoll(signal);
+          signal.throwIfAborted();
+          const payload = await post(ENDPOINTS.refresh, { provider: 'agy' });
+          signal.throwIfAborted();
+          const quota = extractQuotaSnapshot(payload);
+          const item = isValidQuotaSnapshot(quota) && quota.items.find((it) => it?.id === 'agy');
+          if (payload.ok !== true || item?.ok !== true || item.stale) return { status: 'failed' };
+          const sample = target.id
+            ? item.accounts?.find((a) => a.id === target.id && a.quotaGroup === target.quotaGroup)
+            : item;
+          const after = Date.parse(sample?.dataUpdatedAt);
+          // With no baseline, an old sample rediscovered after a read error
+          // cannot confirm this sync. Require a sample from this attempt.
+          if (Number.isFinite(before) ? after > before : after >= startedAt) {
+            return { status: 'updated', quota };
+          }
+        }
+      } catch (err) {
+        if (signal.aborted) return { status: signal.reason === 'timeout' ? 'timeout' : null };
+        if (err?.status === 401 || err?.status === 403) return { status: 'auth' };
+        if (err?.status === 404) return { status: 'unavailable' };
+        return { status: 'failed' };
+      } finally {
+        clearTimeout(deadline);
+      }
+    }
+
+    function BoardIcon() {
+      return h(
+        'svg',
+        {
+          width: 13,
+          height: 13,
+          viewBox: '0 0 16 16',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.5,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+        },
+        h('rect', { x: 2, y: 2.5, width: 12, height: 11, rx: 2 }),
+        h('line', { x1: 5, y1: 6.5, x2: 11, y2: 6.5 }),
+        h('line', { x1: 5, y1: 9.5, x2: 9, y2: 9.5 })
+      );
+    }
+
+    function ChevronIcon(props) {
+      return h(
+        'svg',
+        {
+          width: 12,
+          height: 12,
+          viewBox: '0 0 16 16',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.7,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+          className: props && props.open ? 'sb-chevron sb-chevron-open' : 'sb-chevron',
+        },
+        h('polyline', { points: '4 6 8 10 12 6' })
+      );
+    }
+
+    function RefreshIcon() {
+      return h(
+        'svg',
+        {
+          width: 12,
+          height: 12,
+          viewBox: '0 0 16 16',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.5,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+        },
+        h('path', { d: 'M13.5 8a5.5 5.5 0 1 1-1.4-3.65' }),
+        h('polyline', { points: '13.5 2.5 13.5 5.5 10.5 5.5' })
+      );
+    }
+
+    function pickToneClass(mode, pct) {
+      if (mode === 'remaining') {
+        if (pct <= 10) return 'sb-bar-err';
+        if (pct <= 25) return 'sb-bar-warn';
+        return 'sb-bar-good';
+      }
+      if (pct >= 90) return 'sb-bar-err';
+      if (pct >= 75) return 'sb-bar-warn';
+      return 'sb-bar-ok';
+    }
+
+    function localizeWindowName(win, tr) {
+      if (!win || typeof win !== 'object') return '';
+      const candidates = [];
+      if (typeof win.id === 'string' && win.id) candidates.push(win.id.toLowerCase());
+      if (typeof win.name === 'string' && win.name) candidates.push(win.name.toLowerCase());
+      for (const candidate of candidates) {
+        const key = 'quota.window.' + candidate;
+        const localized = tr(key);
+        if (localized && localized !== key) return localized;
+      }
+      return win.name || win.id || '';
+    }
+
+    function renderWindowRow(win, mode, tr, keyPrefix) {
+      const pct = clampPercent(mode === 'remaining' ? win.remainingPercent : win.usedPercent);
+      const pctLabel = mode === 'remaining' ? tr('quota.remaining', { pct }) : tr('quota.used', { pct });
+      const resetText = formatTimeShort(win.resetsAt);
+      const name = localizeWindowName(win, tr);
+      return h(
+        'div',
+        { key: keyPrefix + '-' + (win.id || name), className: 'sb-win-row' },
+        h(
+          'div',
+          { className: 'sb-win-top' },
+          h('span', { className: 'sb-win-name' }, name),
+          h(
+            'span',
+            { className: 'sb-win-stats' },
+            h('span', { className: 'sb-win-pct' }, pctLabel),
+            resetText ? h('span', null, tr('quota.resetsAt', { time: resetText })) : null
+          )
+        ),
+        h(
+          'div',
+          {
+            className: 'sb-bar-track',
+            role: 'progressbar',
+            'aria-label': name ? name + ' ' + pctLabel : pctLabel,
+            'aria-valuemin': 0,
+            'aria-valuemax': 100,
+            'aria-valuenow': pct,
+          },
+          h('div', {
+            className: 'sb-bar-fill ' + pickToneClass(mode, pct),
+            style: { width: pct + '%' },
+          })
+        )
+      );
+    }
+
+    function buildQuotaSummaryText(item, tr) {
+      if (!item) return null;
+      const shortNames = {
+        'opencode-go': 'OpenCode',
+        agy: 'agy',
+        codex: 'Codex',
+        workbuddy: 'WB',
+      };
+      const label = shortNames[item.id] || item.label || item.id;
+      const isErr = item.ok === false;
+      const isStale = Boolean(item.stale || item.dataStale);
+      const statusSuffix = isStale
+        ? ' (' + tr('quota.compact.staleTag') + '!)'
+        : isErr
+        ? ' !'
+        : '';
+
+      if (item.id === 'workbuddy') {
+        const bal = item.credits && typeof item.credits.balance === 'number' ? item.credits.balance : null;
+        if (bal !== null && Number.isFinite(bal)) {
+          return {
+            text: label + ' ' + bal.toFixed(2) + statusSuffix,
+            cls: isErr || isStale ? 'sb-qpill sb-qpill-warn' : 'sb-qpill sb-qpill-ok',
+          };
+        }
+        return {
+          text: label + (isStale ? ' (' + tr('quota.compact.staleTag') + '!)' : isErr ? ' !' : ' —'),
+          cls: isErr ? 'sb-qpill sb-qpill-err' : isStale ? 'sb-qpill sb-qpill-warn' : 'sb-qpill sb-qpill-ok',
+        };
+      }
+
+      const wins =
+        Array.isArray(item.windows) && item.windows.length > 0
+          ? item.windows
+          : item.id === 'agy' && Array.isArray(item.accounts) && item.accounts[0] && Array.isArray(item.accounts[0].windows)
+          ? item.accounts[0].windows
+          : [];
+      const first = wins[0];
+      if (!first) {
+        return {
+          text: label + (isStale ? ' (' + tr('quota.compact.staleTag') + '!)' : isErr ? ' !' : ' —'),
+          cls: isErr ? 'sb-qpill sb-qpill-err' : isStale ? 'sb-qpill sb-qpill-warn' : 'sb-qpill sb-qpill-ok',
+        };
+      }
+      if (item.id === 'agy') {
+        const pct = clampPercent(first.remainingPercent);
+        const pctText = tr('quota.compact.remaining', { pct });
+        return {
+          text: label + ' ' + pctText + statusSuffix,
+          cls: isErr || isStale || pct <= 15 ? 'sb-qpill sb-qpill-warn' : 'sb-qpill sb-qpill-ok',
+        };
+      }
+      const pct = clampPercent(first.usedPercent);
+      const winLabel = item.id === 'opencode-go' ? localizeWindowName(first, tr) : '';
+      const winTag = winLabel ? ' ' + winLabel : '';
+      const pctText = tr('quota.compact.used', { pct });
+      return {
+        text: label + winTag + ' ' + pctText + statusSuffix,
+        cls: isErr || isStale || pct >= 85 ? 'sb-qpill sb-qpill-warn' : 'sb-qpill sb-qpill-ok',
+      };
+    }
+
+    function buildCompactAriaLabel({ expanded, summaries, loading, loadError, tr }) {
+      const action = expanded ? tr('board.collapse') : tr('board.expand');
+      const parts = [];
+      if (Array.isArray(summaries) && summaries.length > 0) {
+        for (const s of summaries) {
+          if (s && s.text) parts.push(s.text);
+        }
+      } else if (loading) {
+        parts.push(tr('quota.summary.loading'));
+      } else if (!loadError) {
+        parts.push(tr('quota.empty'));
+      }
+      if (loadError) {
+        parts.push(tr('quota.summary.error'));
+      }
+      return parts.length > 0 ? action + ' — ' + parts.join(', ') : action;
+    }
+
+    function createSubagentBoardComponent(locale) {
+      return function SubagentBoard() {
+        const [, setLocaleRev] = useState(0);
+        const [loading, setLoading] = useState(true);
+        const [refreshing, setRefreshing] = useState(false);
+        const [saving, setSaving] = useState(false);
+        const [loadError, setLoadError] = useState(null);
+        const [saveFeedback, setSaveFeedback] = useState(null);
+        const [stateData, setStateData] = useState(null);
+        const [prefsState, setPrefsState] = useState(createEmptyPrefsState);
+        const [lastFetchedAt, setLastFetchedAt] = useState(null);
+        const [agySync, setAgySync] = useState(null);
+        const syncing = agySync?.status === 'syncing';
+
+        const savedPrefs = prefsState.savedPrefs;
+        const draft = prefsState.draft;
+
+        const mountedRef = useRef(true);
+        const stateDataRef = useRef(null);
+        const prefsStateRef = useRef(prefsState);
+        const activeControllersRef = useRef(null);
+        if (!activeControllersRef.current) {
+          activeControllersRef.current = new Set();
+        }
+        const activeGetControllerRef = useRef(null);
+        const manualQuotaRef = useRef(null);
+        const pollTimerRef = useRef(null);
+        const requestSeqRef = useRef(0);
+        stateDataRef.current = stateData;
+        prefsStateRef.current = prefsState;
+
+        const trackController = useCallback((controller) => {
+          if (controller && activeControllersRef.current) {
+            activeControllersRef.current.add(controller);
+          }
+        }, []);
+
+        const untrackController = useCallback((controller) => {
+          if (controller && activeControllersRef.current) {
+            activeControllersRef.current.delete(controller);
+          }
+        }, []);
+
+        const abortGetRequest = useCallback(() => {
+          const ctrl = activeGetControllerRef.current;
+          if (!ctrl) return;
+          activeGetControllerRef.current = null;
+          if (activeControllersRef.current) {
+            activeControllersRef.current.delete(ctrl);
+          }
+          try {
+            ctrl.abort();
+          } catch {}
+        }, []);
+
+        const abortAllRequests = useCallback(() => {
+          activeGetControllerRef.current = null;
+          const set = activeControllersRef.current;
+          if (!set) return;
+          for (const ctrl of Array.from(set)) {
+            try {
+              ctrl.abort();
+            } catch {}
+          }
+          set.clear();
+        }, []);
+
+        useEffect(() => {
+          if (!locale || typeof locale.subscribe !== 'function') return undefined;
+          let active = true;
+          try {
+            const unsub = locale.subscribe(() => {
+              if (active) setLocaleRev((n) => n + 1);
+            });
+            return typeof unsub === 'function'
+              ? () => {
+                  active = false;
+                  unsub();
+                }
+              : () => {
+                  active = false;
+                };
+          } catch {
+            return undefined;
+          }
+        }, []);
+
+        const t = createTranslator(locale);
+
+        const providerKeys = useMemo(
+          () => getProviderKeys(stateData && stateData.options, savedPrefs || draft),
+          [stateData, savedPrefs, draft]
+        );
+
+        const isDirty = useMemo(
+          () => Boolean(savedPrefs && draft && prefsDiffer(savedPrefs, draft, providerKeys)),
+          [savedPrefs, draft, providerKeys]
+        );
+
+        const loadState = useCallback(async ({ silent = false } = {}) => {
+          if (!mountedRef.current) return;
+          const keepQuota = Boolean(manualQuotaRef.current);
+          abortGetRequest();
+          const controller = typeof AbortController === 'function' ? new AbortController() : null;
+          activeGetControllerRef.current = controller;
+          trackController(controller);
+          const seq = ++requestSeqRef.current;
+
+          if (!silent && !stateDataRef.current) {
+            setLoading(true);
+          }
+
+          try {
+            const url = ENDPOINTS.state + '?_=' + Date.now();
+            const payload = await fetchJson(url, {
+              method: 'GET',
+              headers: { Accept: 'application/json' },
+              ...(controller ? { signal: controller.signal } : {}),
+            });
+            if (!mountedRef.current || seq !== requestSeqRef.current) return;
+            if (!payload || typeof payload !== 'object') {
+              throw createHttpError('Invalid state response from server', 200, 'INVALID_STATE');
+            }
+            const options = payload.options && typeof payload.options === 'object' ? payload.options : null;
+            if (!options || !options.providers || !payload.prefs || typeof payload.prefs !== 'object') {
+              throw createHttpError('Incomplete state response from server', 200, 'INVALID_STATE');
+            }
+            const nextQuota = extractQuotaSnapshot(payload);
+            if (!isValidQuotaSnapshot(nextQuota)) {
+              throw createHttpError('Invalid quota snapshot from server', 200, 'INVALID_QUOTA');
+            }
+            const effectiveSaved = resolveEffectiveServerSaved(payload.prefs, payload.codex, options);
+            setStateData((prev) => ({
+              prefs: effectiveSaved,
+              options,
+              quota: keepQuota && prev ? prev.quota : nextQuota,
+              codex: payload.codex || null,
+            }));
+            if (!keepQuota) setAgySync(null);
+            setPrefsState((prev) => reconcilePrefsOnServerState(prev, payload.prefs, payload.codex, options));
+            setLoadError(null);
+            setLastFetchedAt(Date.now());
+          } catch (err) {
+            if (!mountedRef.current || seq !== requestSeqRef.current) return;
+            if (err && err.name === 'AbortError') return;
+            setLoadError(err && err.message ? err.message : 'Network error');
+          } finally {
+            untrackController(controller);
+            if (activeGetControllerRef.current === controller) {
+              activeGetControllerRef.current = null;
+            }
+            if (mountedRef.current && seq === requestSeqRef.current) {
+              setLoading(false);
+            }
+          }
+        }, [abortGetRequest, trackController, untrackController]);
+
+        useEffect(() => {
+          mountedRef.current = true;
+          const doc = typeof document !== 'undefined' ? document : null;
+
+          const stopPolling = () => {
+            if (pollTimerRef.current !== null) {
+              clearInterval(pollTimerRef.current);
+              pollTimerRef.current = null;
+            }
+          };
+
+          const startPolling = () => {
+            stopPolling();
+            pollTimerRef.current = setInterval(() => {
+              if (manualQuotaRef.current || doc?.visibilityState === 'hidden') return;
+              void loadState({ silent: true });
+            }, AUTO_REFRESH_MS);
+          };
+
+          const isHidden = Boolean(doc && doc.visibilityState === 'hidden');
+          if (!isHidden) {
+            void loadState({ silent: false });
+            startPolling();
+          }
+
+          const handleVisibilityChange = () => {
+            if (!mountedRef.current || !doc) return;
+            if (doc.visibilityState === 'hidden') {
+              stopPolling();
+              ++requestSeqRef.current;
+              abortGetRequest();
+              manualQuotaRef.current?.abort();
+              manualQuotaRef.current = null;
+              setAgySync(null);
+              setRefreshing(false);
+            } else {
+              void loadState({ silent: true });
+              startPolling();
+            }
+          };
+
+          if (doc && typeof doc.addEventListener === 'function') {
+            doc.addEventListener('visibilitychange', handleVisibilityChange);
+          }
+
+          return () => {
+            mountedRef.current = false;
+            ++requestSeqRef.current;
+            manualQuotaRef.current = null;
+            stopPolling();
+            if (doc && typeof doc.removeEventListener === 'function') {
+              doc.removeEventListener('visibilitychange', handleVisibilityChange);
+            }
+            abortAllRequests();
+          };
+        }, [loadState, abortGetRequest, abortAllRequests]);
+
+        // Serialize the two manual actions and invalidate older GETs even if
+        // the transport ignores cancellation. Save/conflict loads can still rebase prefs.
+        const beginQuotaRequest = useCallback(() => {
+          ++requestSeqRef.current;
+          abortGetRequest();
+          const controller = new AbortController();
+          manualQuotaRef.current = controller;
+          trackController(controller);
+          return controller;
+        }, [abortGetRequest, trackController]);
+
+        const handleAgySync = useCallback(async (target) => {
+          if (!mountedRef.current || manualQuotaRef.current) return;
+          const controller = beginQuotaRequest();
+          setAgySync({ id: target.id, status: 'syncing' });
+          try {
+            const result = await syncAgyQuota(target, controller);
+            if (!mountedRef.current || manualQuotaRef.current !== controller) return;
+            if (result.quota) {
+              setStateData((prev) => prev && { ...prev, quota: result.quota });
+              setLastFetchedAt(Date.now());
+            }
+            setAgySync(result.status ? { id: target.id, status: result.status } : null);
+          } finally {
+            untrackController(controller);
+            if (manualQuotaRef.current === controller) manualQuotaRef.current = null;
+          }
+        }, [beginQuotaRequest, untrackController]);
+
+        const handleRefresh = useCallback(async () => {
+          if (refreshing || manualQuotaRef.current || !mountedRef.current) return;
+          setRefreshing(true);
+          setAgySync(null);
+          if (!hasCompleteCatalogState(stateDataRef.current)) {
+            try {
+              await loadState({ silent: false });
+            } finally {
+              if (mountedRef.current) setRefreshing(false);
+            }
+            return;
+          }
+          const controller = beginQuotaRequest();
+          try {
+            const payload = await fetchJson(ENDPOINTS.refresh, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+              },
+              body: JSON.stringify({}),
+              ...(controller ? { signal: controller.signal } : {}),
+            });
+            if (!mountedRef.current || manualQuotaRef.current !== controller) return;
+            const nextQuota = extractQuotaSnapshot(payload);
+            if (!payload || payload.ok !== true || !isValidQuotaSnapshot(nextQuota)) {
+              throw createHttpError('Invalid quota refresh response from server', 200, 'INVALID_QUOTA');
+            }
+            setStateData((prev) => ({
+              prefs: (prev && prev.prefs) || (prefsStateRef.current && prefsStateRef.current.savedPrefs) || {},
+              options: (prev && prev.options) || null,
+              quota: nextQuota,
+              codex: (prev && prev.codex) || null,
+            }));
+            setLoadError(null);
+            setLastFetchedAt(Date.now());
+          } catch (err) {
+            if (!mountedRef.current || manualQuotaRef.current !== controller) return;
+            if (err && err.name === 'AbortError') return;
+            setLoadError(err && err.message ? err.message : 'Refresh failed');
+          } finally {
+            untrackController(controller);
+            if (manualQuotaRef.current === controller) {
+              manualQuotaRef.current = null;
+              if (mountedRef.current) setRefreshing(false);
+            }
+          }
+        }, [refreshing, loadState, beginQuotaRequest, untrackController]);
+
+        const handleFieldChange = useCallback((providerId, field, value) => {
+          setSaveFeedback(null);
+          const currentOptions = stateDataRef.current && stateDataRef.current.options;
+          setPrefsState((prev) => applyLocalFieldEdit(prev, providerId, field, value, currentOptions));
+        }, []);
+
+        const handleResetDraft = useCallback(() => {
+          setPrefsState((prev) => resetDraftToSaved(prev));
+          setSaveFeedback(null);
+        }, []);
+
+        const handleSavePrefs = useCallback(async () => {
+          const curPrefsState = prefsStateRef.current;
+          if (!curPrefsState || !curPrefsState.draft || saving || !isDirty) return;
+          setSaving(true);
+          setSaveFeedback(null);
+          const controller = typeof AbortController === 'function' ? new AbortController() : null;
+          trackController(controller);
+          try {
+            const reqBody = buildSaveRequestPayload(curPrefsState, providerKeys);
+            const payload = await fetchJson(ENDPOINTS.prefs, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+              },
+              body: JSON.stringify(reqBody),
+              ...(controller ? { signal: controller.signal } : {}),
+            });
+            if (!mountedRef.current) return;
+            const nextOptions =
+              (payload && payload.options && payload.options.providers ? payload.options : null) ||
+              (stateDataRef.current && stateDataRef.current.options) ||
+              null;
+            if (!payload || payload.ok !== true || !isValidPrefsPayload(payload.prefs, providerKeys, nextOptions)) {
+              throw createHttpError('Invalid preferences response from server', 200, 'INVALID_PREFS_RESPONSE');
+            }
+            const nextPrefsState = applySaveSuccess(payload.prefs, payload.codex, nextOptions);
+            const nextQuota = extractQuotaSnapshot(payload);
+            setPrefsState(nextPrefsState);
+            setStateData((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    prefs: nextPrefsState.savedPrefs,
+                    options: nextOptions || prev.options,
+                    quota: isValidQuotaSnapshot(nextQuota) ? nextQuota : prev.quota,
+                    codex: payload.codex !== undefined ? payload.codex : prev.codex,
+                  }
+                : prev
+            );
+            if (payload.codex && payload.codex.error) {
+              setSaveFeedback({
+                kind: 'err',
+                text: t('prefs.saveError', { message: String(payload.codex.error) }),
+              });
+            } else {
+              const backupPath =
+                payload.codex && payload.codex.changed && payload.codex.backupPath
+                  ? payload.codex.backupPath
+                  : null;
+              setSaveFeedback({
+                kind: 'ok',
+                text: backupPath
+                  ? t('prefs.savedCodexBackup', { backup: backupPath })
+                  : t('prefs.saved'),
+              });
+            }
+          } catch (err) {
+            if (!mountedRef.current) return;
+            if (err && err.name === 'AbortError') {
+              setSaveFeedback({
+                kind: 'err',
+                text: t('prefs.saveError', { message: (err && err.message) || 'Request aborted' }),
+              });
+              return;
+            }
+            setSaveFeedback({
+              kind: 'err',
+              text: t('prefs.saveError', { message: (err && err.message) || 'Unknown error' }),
+            });
+            if (isConflictError(err)) {
+              void loadState({ silent: true });
+            }
+          } finally {
+            untrackController(controller);
+            if (mountedRef.current) setSaving(false);
+          }
+        }, [saving, isDirty, providerKeys, t, loadState, trackController, untrackController]);
+
+        const options = stateData && stateData.options ? stateData.options : null;
+        const hasOptions = Boolean(options && options.providers);
+        const quotaItems = normalizeQuotaItems(stateData && stateData.quota);
+        const updatedIso = (stateData && stateData.quota && stateData.quota.updatedAt) || lastFetchedAt;
+        const updatedText = formatTimeSec(updatedIso);
+
+        const renderPrefsSection = () => {
+          if (!hasOptions) {
+            return h(
+              'div',
+              { className: 'sb-section' },
+              h('h4', { className: 'sb-section-title' }, t('prefs.title')),
+              h('div', { className: 'sb-banner' }, t('board.emptyOptions'))
+            );
+          }
+
+          const codexError =
+            stateData && stateData.codex && typeof stateData.codex.error === 'string' && stateData.codex.error
+              ? stateData.codex.error
+              : null;
+
+          return h(
+            'div',
+            { className: 'sb-section' },
+            h('h4', { className: 'sb-section-title' }, t('prefs.title')),
+            h(
+              'div',
+              { className: 'sb-prefs-list' },
+              providerKeys.map((id) => {
+                const prov = options.providers[id];
+                if (!prov) return null;
+                const cur = (draft && draft[id]) || { model: '', effort: '' };
+                const saved = (savedPrefs && savedPrefs[id]) || { model: '', effort: '' };
+                const rowDirty = cur.model !== saved.model || cur.effort !== saved.effort;
+                const models = Array.isArray(prov.models) ? prov.models : [];
+                const efforts = getEffortsForModel(options, id, cur.model);
+                const hasCurrentModel = !cur.model || models.some((m) => m && m.id === cur.model);
+                const hasCurrentEffort = !cur.effort || efforts.includes(cur.effort);
+                const noteKey = prov.noteKey || 'note.' + id;
+                const noteText = t(noteKey);
+                const showNote = noteText && noteText !== noteKey;
+
+                return h(
+                  'div',
+                  {
+                    key: id,
+                    className: rowDirty ? 'sb-pref-item sb-pref-item-dirty' : 'sb-pref-item',
+                  },
+                  h(
+                    'div',
+                    { className: 'sb-pref-row' },
+                    h(
+                      'span',
+                      { className: 'sb-pref-label' },
+                      prov.label || id,
+                      rowDirty ? h('span', { className: 'sb-badge sb-badge-warn' }, t('prefs.dirtyBadge')) : null
+                    ),
+                    h(
+                      'div',
+                      { className: 'sb-pref-controls' },
+                      h(
+                        'select',
+                        {
+                          className: 'sb-select sb-select-model',
+                          'aria-label': t('prefs.modelLabel', { provider: prov.label || id }),
+                          value: cur.model,
+                          disabled: saving || models.length === 0,
+                          onChange: (e) => handleFieldChange(id, 'model', e.target.value),
+                        },
+                        !hasCurrentModel
+                          ? h('option', { key: '__cur_' + cur.model, value: cur.model }, cur.model)
+                          : null,
+                        models.map((m) =>
+                          h('option', { key: m.id, value: m.id }, m.label || m.id)
+                        )
+                      ),
+                      h(
+                        'select',
+                        {
+                          className: 'sb-select sb-select-effort',
+                          'aria-label': t('prefs.effortLabel', { provider: prov.label || id }),
+                          value: cur.effort,
+                          disabled: saving || efforts.length === 0,
+                          onChange: (e) => handleFieldChange(id, 'effort', e.target.value),
+                        },
+                        !hasCurrentEffort
+                          ? h('option', { key: '__cur_' + cur.effort, value: cur.effort }, cur.effort)
+                          : null,
+                        efforts.map((eff) => h('option', { key: eff, value: eff }, eff))
+                      )
+                    )
+                  ),
+                  showNote
+                    ? h(
+                        'p',
+                        {
+                          className: id === 'codex' ? 'sb-pref-note sb-pref-note-warn' : 'sb-pref-note',
+                        },
+                        noteText
+                      )
+                    : null,
+                  id === 'codex' && codexError
+                    ? h(
+                        'p',
+                        { className: 'sb-pref-note sb-msg-err', role: 'alert' },
+                        t('prefs.codexReadError', { message: codexError })
+                      )
+                    : null
+                );
+              })
+            ),
+            h(
+              'div',
+              { className: 'sb-prefs-footer' },
+              h(
+                'div',
+                { className: 'sb-prefs-status' },
+                isDirty
+                  ? h('span', { className: 'sb-msg-warn' }, t('prefs.unsaved'))
+                  : saveFeedback
+                  ? h(
+                      'span',
+                      { className: saveFeedback.kind === 'ok' ? 'sb-msg-ok' : 'sb-msg-err' },
+                      saveFeedback.text
+                    )
+                  : null,
+                isDirty && saveFeedback && saveFeedback.kind === 'err'
+                  ? h('span', { className: 'sb-msg-err' }, saveFeedback.text)
+                  : null
+              ),
+              h(
+                'div',
+                { className: 'sb-prefs-actions' },
+                isDirty
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'sb-btn',
+                        disabled: saving,
+                        onClick: handleResetDraft,
+                      },
+                      t('prefs.reset')
+                    )
+                  : null,
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'sb-btn sb-btn-primary',
+                    disabled: !isDirty || saving || !hasOptions,
+                    onClick: () => void handleSavePrefs(),
+                  },
+                  saving ? t('prefs.saving') : t('prefs.save')
+                )
+              )
+            )
+          );
+        };
+
+        const renderAgySource = (sample, account) => {
+          const { label, warning } = agySourceText(sample, t);
+          const target = account || { dataUpdatedAt: sample.dataUpdatedAt };
+          const status = agySync?.id === target.id ? agySync?.status : null;
+          const buttonLabel = status === 'syncing' ? 'agy.syncing' : account ? 'agy.sync' : 'agy.syncAll';
+          return h(
+            'div',
+            { className: 'sb-agy-source sb-qcard-meta' },
+            h('span', null, label),
+            account?.canSync === false ? null : h('button', {
+              type: 'button',
+              className: 'sb-btn',
+              disabled: syncing || refreshing || loading,
+              onClick: () => void handleAgySync(target),
+            }, t(buttonLabel)),
+            warning ? h('span', { className: 'sb-badge sb-badge-warn' }, warning) : null,
+            status && status !== 'syncing'
+              ? h('span', {
+                  role: 'status',
+                  className: status === 'updated' ? 'sb-qcard-meta' : 'sb-qcard-error',
+                }, t('agy.' + status))
+              : null
+          );
+        };
+
+        const renderQuotaCard = (item) => {
+          const mode = item.id === 'agy' ? 'remaining' : 'used';
+          const titleKey = 'provider.' + item.id;
+          const localizedTitle = t(titleKey);
+          const title = localizedTitle && localizedTitle !== titleKey ? localizedTitle : item.label || item.id;
+          const lastOk = formatTimeShort(item.lastSuccessAt);
+          const hasAccounts = item.id === 'agy' && Array.isArray(item.accounts) && item.accounts.length > 0;
+          const gemini = hasAccounts && item.accounts.every((a) => a.quotaGroup === 'google');
+          const hasWindows = Array.isArray(item.windows) && item.windows.length > 0;
+          const hasCredits =
+            item.credits && typeof item.credits.balance === 'number' && Number.isFinite(item.credits.balance);
+
+          return h(
+            'div',
+            { key: item.id, className: 'sb-qcard' },
+            h(
+              'div',
+              { className: 'sb-qcard-head' },
+              h('span', { className: 'sb-qcard-title' }, gemini ? title + ' · Gemini' : title),
+              h(
+                'span',
+                { className: 'sb-qcard-tags' },
+                item.plan ? h('span', { className: 'sb-badge sb-badge-idle' }, String(item.plan)) : null,
+                item.ok === false
+                  ? h(
+                      'span',
+                      { className: item.stale ? 'sb-badge sb-badge-warn' : 'sb-badge sb-badge-err' },
+                      item.stale ? t('quota.stale') : t('quota.errorTag')
+                    )
+                  : null
+              )
+            ),
+            item.ok === false
+              ? h(
+                  'div',
+                  { className: 'sb-qcard-error' },
+                  item.error || t('quota.unavailable'),
+                  lastOk
+                    ? h('div', { className: 'sb-qcard-meta' }, t('quota.lastSuccess', { time: lastOk }))
+                    : null
+                )
+              : null,
+            item.id === 'agy' && !hasAccounts ? renderAgySource(item, null) : null,
+            hasAccounts && agySync?.status === 'updated' && !agySync.id
+              ? h('span', { role: 'status', className: 'sb-qcard-meta' }, t('agy.updated'))
+              : null,
+            hasCredits
+              ? h(
+                  'div',
+                  { className: 'sb-credits-box' },
+                  h('span', { className: 'sb-credits-num' }, item.credits.balance.toFixed(2)),
+                  h('span', { className: 'sb-credits-unit' }, t('quota.creditsUnit'))
+                )
+              : null,
+            hasAccounts
+              ? h(
+                  'div',
+                  { className: 'sb-win-list' },
+                  item.accounts.map((acc, idx) => {
+                    const wins = Array.isArray(acc && acc.windows) ? acc.windows : [];
+                    return h(
+                      'div',
+                      { key: (acc && acc.id) || String(idx), className: 'sb-acct-block' },
+                      h('div', { className: 'sb-acct-name' }, acc.name || acc.id,
+                        !gemini && acc.quotaGroup ? ' · ' + acc.quotaGroup : ''),
+                      renderAgySource(item.accounts.length === 1 ? item : acc, acc),
+                      wins.map((w) => renderWindowRow(w, mode, t, item.id + '-' + ((acc && acc.id) || idx)))
+                    );
+                  })
+                )
+              : hasWindows
+              ? h(
+                  'div',
+                  { className: 'sb-win-list' },
+                  item.windows.map((w) => renderWindowRow(w, mode, t, item.id))
+                )
+              : !hasCredits && item.ok !== false
+              ? h('div', { className: 'sb-qcard-meta' }, t('quota.empty'))
+              : null
+          );
+        };
+
+        const renderPageContent = () => {
+          return h(
+            'div',
+            { className: 'sb-card sb-card-page', role: 'region', 'aria-label': t('board.title') },
+            h(
+              'div',
+              { className: 'sb-header' },
+              h(
+                'div',
+                { className: 'sb-header-info sb-page-heading' },
+                h(
+                  'div',
+                  { className: 'sb-page-title-row' },
+                  h('h3', { className: 'sb-header-title' }, t('board.title')),
+                  h('p', { className: 'sb-page-subtitle' }, t('board.subtitle'))
+                ),
+                updatedText
+                  ? h('span', { className: 'sb-header-time' }, t('board.updatedAt', { time: updatedText }))
+                  : null
+              ),
+              h(
+                'div',
+                { className: 'sb-header-actions' },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'sb-btn',
+                    disabled: refreshing || syncing || loading,
+                    onClick: () => void handleRefresh(),
+                  },
+                  h(RefreshIcon, null),
+                  refreshing ? t('board.refreshing') : t('board.refresh')
+                )
+              )
+            ),
+            loading && !stateData
+              ? h('div', { className: 'sb-banner' }, t('board.loading'))
+              : null,
+            loadError
+              ? h(
+                  'div',
+                  { className: 'sb-banner sb-banner-err', role: 'alert' },
+                  h('span', null, t('board.loadError', { message: loadError })),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'sb-btn',
+                      onClick: () =>
+                        void (hasCompleteCatalogState(stateData)
+                          ? handleRefresh()
+                          : loadState({ silent: false })),
+                    },
+                    t('board.retry')
+                  )
+                )
+              : null,
+            stateData ? renderPrefsSection() : null,
+            stateData
+              ? h(
+                  'div',
+                  { className: 'sb-section' },
+                  h('h4', { className: 'sb-section-title' }, t('quota.title')),
+                  quotaItems.length > 0
+                    ? h('div', { className: 'sb-quota-grid' }, quotaItems.map(renderQuotaCard))
+                    : h('div', { className: 'sb-banner' }, t('quota.empty'))
+                )
+              : null
+          );
+        };
+
+        return h(
+          'div',
+          { className: 'sb-root sb-page' },
+          h('style', null, STYLES),
+          h('div', { className: 'sb-page-inner' }, renderPageContent())
+        );
+      };
+    }
+
+    const plugin = {
+      inject: ['slots', 'locale'],
+      apply(ctx) {
+        if (!ctx) return;
+        registerLocaleDictionaries(ctx);
+        const SubagentBoard = createSubagentBoardComponent(ctx.locale);
+        const label = createTranslator(ctx.locale);
+        if (ctx.slots && typeof ctx.slots.inject === 'function' && typeof ctx.slots.register === 'function') {
+          try {
+            ctx.slots.inject(SLOT_NAME, () =>
+              ctx.slots.register(
+                {
+                  name: SLOT_NAME,
+                  id: SLOT_ID,
+                  order: SLOT_ORDER,
+                  label: () => label('board.tab'),
+                },
+                SubagentBoard
+              )
+            );
+          } catch (err) {
+            try {
+              console.warn('[dsh-subagent-board] slot registration failed:', err);
+            } catch {}
+          }
+        }
+      },
+    };
+
+    Object.defineProperty(plugin, '__test', {
+      enumerable: false,
+      value: {
+        DICTS,
+        createTranslator,
+        fetchJson,
+        agySourceText,
+        syncAgyQuota,
+        isConflictError,
+        getModelEntry,
+        getEffortsForModel,
+        getDefaultEffortForModel,
+        normalizeDraftPrefs,
+        isValidPrefsPayload,
+        isValidQuotaSnapshot,
+        hasCompleteCatalogState,
+        isValidCodexDiskValue,
+        resolveEffectiveServerSaved,
+        createEmptyPrefsState,
+        reconcilePrefsOnServerState,
+        applyLocalFieldEdit,
+        resetDraftToSaved,
+        applySaveSuccess,
+        buildSaveRequestPayload,
+        localizeWindowName,
+        buildQuotaSummaryText,
+        buildCompactAriaLabel,
+      },
+    });
+
+    return plugin;
+  },
+});

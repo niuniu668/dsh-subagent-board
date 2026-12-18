@@ -1,0 +1,60 @@
+{
+  "name": "@local/dsh-subagent-board",
+  "version": "0.1.0",
+  "description": "Switch agy, Codex and WorkBuddy subagent models and reasoning effort, and monitor OpenCode Go, agy, Codex and WorkBuddy quotas in DeepSeek Harness.",
+  "author": "niuniu668",
+  "license": "MIT",
+  "homepage": "https://github.com/niuniu668/dsh-subagent-board#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/niuniu668/dsh-subagent-board.git"
+  },
+  "bugs": {
+    "url": "https://github.com/niuniu668/dsh-subagent-board/issues"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "cordis",
+    "subagent",
+    "quota",
+    "codex",
+    "workbuddy"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "lib",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "docs",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4",
+    "node": ">=22"
+  }
+}
