@@ -126,7 +126,6 @@ function withTimeout(promise, timeoutMs, signal) {
       timer = setTimeout(() => {
         finish(reject, new Error('Catalog discovery timed out'));
       }, timeoutMs);
-      if (typeof timer.unref === 'function') timer.unref();
     }
     if (signal) {
       onAbort = () => finish(reject, new Error('Catalog discovery aborted'));
