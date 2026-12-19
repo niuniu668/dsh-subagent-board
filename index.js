@@ -6,15 +6,18 @@
  * when delegating to agy or WorkBuddy. Codex preferences are written to the
  * top-level model / model_reasoning_effort keys of ~/.codex/config.toml.
  */
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { CATALOG, PROVIDER_IDS, defaultEffortForModel, defaultPrefs, effortsForModel, publicCatalog } from './lib/catalog.js';
 import { createPrefsStore, normalizePrefs, PrefsValidationError } from './lib/prefs.js';
 import { readCodexConfig, updateCodexConfig } from './lib/codex-config.js';
 import { createQuotaService, QUOTA_PROVIDER_IDS } from './lib/quotas.js';
 
 export const PACKAGE_NAME = '@local/dsh-subagent-board';
-export const PACKAGE_VERSION = '0.1.0';
+export const PACKAGE_VERSION = '0.2.0';
 export const BOARD_ROUTE_PREFIX = '/plugins/subagent-board';
 
 class BoardHttpError extends Error {
@@ -94,7 +97,19 @@ function validPair(providerId, pair, catalog = CATALOG) {
 }
 
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 2000;
+const DEFAULT_AGY_MODELS_CACHE_TTL_MS = 300_000;
+const DEFAULT_AGY_MODELS_RETRY_COOLDOWN_MS = 30_000;
+const DEFAULT_AGY_MODELS_TIMEOUT_MS = 20_000;
+const DEFAULT_AGY_MODELS_WAIT_MS = 50;
+const AGY_MODELS_STDOUT_LIMIT_BYTES = 256 * 1024;
 const EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const AGY_EFFORT_SUFFIXES = [...EFFORT_ORDER].sort((a, b) => b.length - a.length || a.localeCompare(b));
+const DSH_AGY_LINK_FALLBACK_MARKERS = [
+  'gemini-4-argon',
+  'gemini-pro-orchestrator-g1-pro',
+  'gemini-3.8-flash',
+  'gpt-oss-120b-medium',
+];
 
 function sortEfforts(list) {
   const rank = new Map(EFFORT_ORDER.map((id, index) => [id, index]));
@@ -491,6 +506,237 @@ async function queryLlmProvider(llmClient, llmProviderId, signal, timeoutMs, { a
   });
 }
 
+function splitAgyEffortSuffix(slug) {
+  const id = typeof slug === 'string' ? slug.trim() : '';
+  for (const effort of AGY_EFFORT_SUFFIXES) {
+    const suffix = `-${effort}`;
+    if (id.length > suffix.length && id.endsWith(suffix)) {
+      return { base: id.slice(0, -suffix.length), effort };
+    }
+  }
+  return { base: id, effort: undefined };
+}
+
+function stripAgyEffortLabel(label, effort) {
+  if (typeof label !== 'string') return '';
+  const escaped = effort.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return label.replace(new RegExp(`\\s*(?:\\(${escaped}\\)|-\\s*${escaped}|${escaped})\\s*$`, 'i'), '').trim();
+}
+
+function pickAgyDefaultEffort(efforts) {
+  for (const pref of ['high', 'medium', 'low']) {
+    if (efforts.includes(pref)) return pref;
+  }
+  return efforts[0];
+}
+
+function isStaleAgyLinkFallback(models) {
+  if (!Array.isArray(models) || models.length === 0) return false;
+  const ids = new Set(models.map((m) => (m && typeof m.id === 'string' ? m.id.trim() : '')).filter(Boolean));
+  return DSH_AGY_LINK_FALLBACK_MARKERS.every((marker) => ids.has(marker)) && !ids.has('gemini-helium');
+}
+
+function stripAnsiAndBom(text) {
+  return String(text)
+    .replace(/^\uFEFF/, '')
+    .replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+}
+
+function extractAgyModelsJson(parsed) {
+  let arr = null;
+  if (Array.isArray(parsed)) {
+    arr = parsed;
+  } else if (isObject(parsed)) {
+    for (const key of ['models', 'items', 'data', 'result']) {
+      if (Array.isArray(parsed[key])) {
+        arr = parsed[key];
+        break;
+      }
+    }
+  }
+  if (!arr) return null;
+  const out = [];
+  for (const item of arr) {
+    if (typeof item === 'string') {
+      const id = item.trim();
+      if (id) out.push({ id, name: id });
+      continue;
+    }
+    if (!isObject(item)) continue;
+    const rawSlug = item.slug ?? item.id ?? item.name ?? item.model;
+    const rawLabel = item.label ?? item.display_name ?? item.displayName ?? item.title ?? rawSlug;
+    if (typeof rawSlug === 'string' && rawSlug.trim()) {
+      const id = rawSlug.trim();
+      const name = typeof rawLabel === 'string' && rawLabel.trim() ? rawLabel.trim() : id;
+      out.push({ id, name });
+    }
+  }
+  return out;
+}
+
+/**
+ * Parse `agy models` CLI stdout (`<slug>\t<label>` / `<slug>  <label>` / JSON)
+ * into deduplicated `{ id, name }` records while skipping status/noise lines.
+ */
+export function parseAgyModelsOutput(stdout) {
+  const text = stripAnsiAndBom(stdout ?? '').trim();
+  if (!text) return [];
+
+  let candidates = null;
+  if (text.startsWith('[') || text.startsWith('{')) {
+    try {
+      candidates = extractAgyModelsJson(JSON.parse(text));
+    } catch {
+      candidates = null;
+    }
+  }
+
+  if (!candidates) {
+    candidates = [];
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (/^(fetching\b|error\b|failed\b|warning\b|please sign in\b|tip:|loading\b|note:|usage:)/i.test(line)) {
+        continue;
+      }
+      const match = line.match(/^(\S+)(?:\t+|\s{2,})(.+)$/);
+      if (match && match[1] && match[2]) {
+        candidates.push({ id: match[1].trim(), name: match[2].trim() });
+      } else if (/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(line)) {
+        candidates.push({ id: line, name: line });
+      }
+    }
+  }
+
+  const seen = new Set();
+  const deduped = [];
+  for (const item of candidates) {
+    if (!item || typeof item.id !== 'string') continue;
+    const id = item.id.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : id;
+    deduped.push({ id, name });
+  }
+  return deduped;
+}
+
+/**
+ * Normalize agy/antigravity discovered model entries into base-id entries
+ * with aggregated effort sets. Already-resolved entries (with explicit
+ * reasoning/efforts) pass through untouched; raw effort-suffixed slugs
+ * (e.g. `gemini-helium-high`..`-low`) fold into one base model when a bare
+ * base or sibling effort slug exists, while orchestrator and lone slugs
+ * remain verbatim.
+ */
+export function foldAgyDiscoveredModels(rawModels) {
+  if (!Array.isArray(rawModels)) return [];
+  const valid = [];
+  const seenRaw = new Set();
+  for (const item of rawModels) {
+    if (!isObject(item) || typeof item.id !== 'string') continue;
+    const id = item.id.trim();
+    if (!id || seenRaw.has(id)) continue;
+    seenRaw.add(id);
+    valid.push({ ...item, id });
+  }
+  if (valid.length === 0) return [];
+
+  const rawIds = new Set(valid.map((m) => m.id));
+  const siblingCounts = new Map();
+  for (const item of valid) {
+    if (extractReasoningInfo(item).efforts) continue;
+    if (!item.id.startsWith('gemini') && !item.id.startsWith('argon') && !item.id.startsWith('claude')) continue;
+    const split = splitAgyEffortSuffix(item.id);
+    if (split.effort) {
+      siblingCounts.set(split.base, (siblingCounts.get(split.base) || 0) + 1);
+    }
+  }
+
+  const foldedMap = new Map();
+  const order = [];
+  for (const item of valid) {
+    const existingReasoning = extractReasoningInfo(item);
+    const canFold = !existingReasoning.efforts
+      && (item.id.startsWith('gemini') || item.id.startsWith('argon') || item.id.startsWith('claude'));
+    if (canFold) {
+      const { base, effort } = splitAgyEffortSuffix(item.id);
+      if (effort && (rawIds.has(base) || (siblingCounts.get(base) || 0) > 1)) {
+        const rawName = typeof item.label === 'string' && item.label.trim()
+          ? item.label.trim()
+          : (typeof item.name === 'string' ? item.name.trim() : '');
+        const cleaned = stripAgyEffortLabel(rawName, effort);
+        let group = foldedMap.get(base);
+        if (!group) {
+          group = {
+            id: base,
+            name: cleaned && cleaned !== item.id ? cleaned : base,
+            efforts: new Set(),
+            explicit: null,
+          };
+          foldedMap.set(base, group);
+          order.push(base);
+        } else if (group.name === base && cleaned && cleaned !== item.id && cleaned !== base) {
+          group.name = cleaned;
+        }
+        group.efforts.add(effort);
+        continue;
+      }
+    }
+
+    const baseId = item.id;
+    const itemName = typeof item.label === 'string' && item.label.trim()
+      ? item.label.trim()
+      : (typeof item.name === 'string' && item.name.trim() ? item.name.trim() : '');
+    let entry = foldedMap.get(baseId);
+    if (!entry) {
+      entry = {
+        id: baseId,
+        explicit: item,
+        efforts: new Set(),
+        name: itemName || baseId,
+      };
+      foldedMap.set(baseId, entry);
+      order.push(baseId);
+    } else {
+      entry.explicit = item;
+      if (itemName && itemName !== baseId) {
+        entry.name = itemName;
+      }
+    }
+  }
+
+  return order.map((id) => {
+    const entry = foldedMap.get(id);
+    if (entry.explicit) {
+      const explicitReasoning = extractReasoningInfo(entry.explicit);
+      if (!explicitReasoning.efforts && entry.efforts.size > 0) {
+        const sorted = sortEfforts(entry.efforts);
+        const def = pickAgyDefaultEffort(sorted);
+        return {
+          ...entry.explicit,
+          name: entry.name,
+          reasoning: {
+            supportedEfforts: sorted,
+            ...(def ? { defaultEffort: def } : {}),
+          },
+        };
+      }
+      return entry.explicit;
+    }
+    const sorted = sortEfforts(entry.efforts);
+    const def = pickAgyDefaultEffort(sorted);
+    return {
+      id: entry.id,
+      name: entry.name,
+      reasoning: {
+        supportedEfforts: sorted,
+        ...(def ? { defaultEffort: def } : {}),
+      },
+    };
+  });
+}
+
 async function discoverFromLlm(resolveLlm, { signal, timeoutMs, allowedWorkbuddyIds } = {}) {
   const llmClient = typeof resolveLlm === 'function' ? resolveLlm() : resolveLlm;
   if (!llmClient || typeof llmClient.listModels !== 'function') return null;
@@ -526,15 +772,26 @@ async function discoverFromLlm(resolveLlm, { signal, timeoutMs, allowedWorkbuddy
     );
   }
 
-  const agyProviderId = registeredSet
-    ? (registeredSet.has('agy') ? 'agy' : registeredSet.has('antigravity') ? 'antigravity' : null)
-    : 'agy';
-  if (agyProviderId) {
-    tasks.push(
-      queryLlmProvider(llmClient, agyProviderId, signal, timeoutMs).then((models) =>
-        models ? ['agy', { models, replaceModels: false, appendExtra: agyProviderId === 'agy' }] : null,
-      ),
-    );
+  const agyProviderIds = registeredSet
+    ? (registeredSet.has('agy') ? ['agy'] : registeredSet.has('antigravity') ? ['antigravity'] : [])
+    : ['agy', 'antigravity'];
+  if (agyProviderIds.length > 0) {
+    tasks.push((async () => {
+      for (const pid of agyProviderIds) {
+        try {
+          const models = await queryLlmProvider(llmClient, pid, signal, timeoutMs);
+          if (!models || models.length === 0) continue;
+          if (pid === 'antigravity' && isStaleAgyLinkFallback(models)) return null;
+          const folded = foldAgyDiscoveredModels(models);
+          if (folded.length > 0) {
+            return ['agy', { models: folded, replaceModels: true }];
+          }
+        } catch {
+          // Try next candidate provider id when listProviders is absent.
+        }
+      }
+      return null;
+    })());
   }
 
   if (!registeredSet || registeredSet.has('codex')) {
@@ -566,21 +823,309 @@ function pairFromBase(value, field) {
   return { model: value.model, effort: value.effort };
 }
 
+function sanitizeEnvEntries(source) {
+  if (!isObject(source)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(source)) {
+    if (typeof k === 'string' && k !== '' && typeof v === 'string') {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function windowsQuote(arg) {
+  if (!/[ \t\n\v"]/.test(arg)) return arg;
+  const escaped = arg.replace(/(\\+)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1');
+  return `"${escaped.replace(/"/g, '\\"')}"`;
+}
+
+function readActiveAgyPoolAccount(homeDir) {
+  try {
+    const raw = readFileSync(join(homeDir, '.dsh', 'agy-accounts', 'pool.json'), 'utf8');
+    const pool = JSON.parse(stripAnsiAndBom(raw));
+    const accounts = Array.isArray(pool?.accounts) ? pool.accounts : [];
+    const activeId = typeof pool?.activeId === 'string' ? pool.activeId.trim() : '';
+    const active = activeId
+      ? accounts.find((acc) => isObject(acc) && acc.id === activeId && acc.enabled !== false)
+      : null;
+    if (active) return active;
+    return accounts.find((acc) => isObject(acc) && acc.enabled !== false) || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve `agy` executable, proxy env, and optional isolated account home env
+ * from `dsh-agy-link` config (without hardcoding proxy ports), falling back to
+ * `pool.json` active account `proxyUrl` and `baseEnv`.
+ */
+export function resolveAgyEnvAndBin({
+  ctx,
+  configService,
+  homeDir = homedir(),
+  baseEnv = process.env,
+  platform = process.platform,
+  agyEnvOverride,
+  agyBinOverride,
+} = {}) {
+  const linkCfg = resolveAgyLinkConfig(ctx, configService);
+  const poolAccount = readActiveAgyPoolAccount(homeDir);
+
+  const explicitBin = typeof agyBinOverride === 'string' && agyBinOverride.trim()
+    ? agyBinOverride.trim()
+    : '';
+  const agyBin = explicitBin || linkCfg.agyBin || 'agy';
+
+  const poolProxy = poolAccount && typeof poolAccount.proxyUrl === 'string'
+    ? poolAccount.proxyUrl.trim()
+    : '';
+  const proxyUrl = linkCfg.proxyUrl || poolProxy || '';
+
+  const env = { ...sanitizeEnvEntries(baseEnv) };
+  if (env.AGY_CLI_DISABLE_AUTO_UPDATE === undefined) env.AGY_CLI_DISABLE_AUTO_UPDATE = '1';
+  if (env.AGY_CLI_INTERACTIVE_HEADLESS === undefined) env.AGY_CLI_INTERACTIVE_HEADLESS = '1';
+  if (env.AGY_CLI_NONINTERACTIVE_HEADLESS === undefined) env.AGY_CLI_NONINTERACTIVE_HEADLESS = '1';
+  if (env.BROWSER === undefined) env.BROWSER = 'none';
+  if (env.CI === undefined) env.CI = '1';
+
+  // Relocate home only for non-systemHome isolated accounts; leave primary systemHome untouched.
+  if (poolAccount && poolAccount.systemHome !== true && typeof poolAccount.dir === 'string' && poolAccount.dir.trim()) {
+    const dir = poolAccount.dir.trim();
+    const geminiDir = join(dir, '.gemini');
+    env.HOME = dir;
+    env.GEMINI_CLI_HOME = geminiDir;
+    env.ANTIGRAVITY_GEMINI_DIR = geminiDir;
+    env.ANTIGRAVITY_APP_DATA_DIR = join(geminiDir, 'antigravity-cli');
+    if (platform === 'win32') {
+      env.USERPROFILE = dir;
+      const m = dir.match(/^([A-Za-z]:)(.*)$/);
+      if (m) {
+        env.HOMEDRIVE = m[1];
+        env.HOMEPATH = m[2] || '\\';
+      }
+    }
+  }
+
+  if (proxyUrl) {
+    env.HTTP_PROXY = proxyUrl;
+    env.HTTPS_PROXY = proxyUrl;
+    env.ALL_PROXY = proxyUrl;
+    env.http_proxy = proxyUrl;
+    env.https_proxy = proxyUrl;
+    env.all_proxy = proxyUrl;
+    env.NO_PROXY = 'localhost,127.0.0.1,::1';
+    env.no_proxy = 'localhost,127.0.0.1,::1';
+  }
+
+  if (agyEnvOverride !== undefined && agyEnvOverride !== null) {
+    let extra = null;
+    try {
+      extra = typeof agyEnvOverride === 'function' ? agyEnvOverride() : agyEnvOverride;
+    } catch {
+      extra = null;
+    }
+    Object.assign(env, sanitizeEnvEntries(extra));
+  }
+
+  return { agyBin, env };
+}
+
+function normalizeAgyRunnerResult(raw) {
+  if (typeof raw === 'string') {
+    return foldAgyDiscoveredModels(parseAgyModelsOutput(raw));
+  }
+  if (Array.isArray(raw)) {
+    return foldAgyDiscoveredModels(raw);
+  }
+  if (isObject(raw)) {
+    if (typeof raw.stdout === 'string') {
+      return foldAgyDiscoveredModels(parseAgyModelsOutput(raw.stdout));
+    }
+    if (Array.isArray(raw.models)) {
+      return foldAgyDiscoveredModels(raw.models);
+    }
+  }
+  return [];
+}
+
+function makeDefaultAgyModelsRunner({
+  resolveEnvAndBin,
+  timeoutMs = DEFAULT_AGY_MODELS_TIMEOUT_MS,
+  spawnImpl = spawn,
+  platform = process.platform,
+}) {
+  return function defaultRunAgyModels({ signal, timeoutMs: callTimeoutMs } = {}) {
+    const budgetMs = Number.isFinite(callTimeoutMs) && callTimeoutMs > 0 ? callTimeoutMs : timeoutMs;
+    const { agyBin, env } = resolveEnvAndBin();
+    const isWin = platform === 'win32';
+    const isCmd = isWin && /\.(cmd|bat)$/i.test(agyBin);
+    const cmd = isCmd ? 'cmd.exe' : agyBin;
+    const args = isCmd ? ['/d', '/s', '/c', `${windowsQuote(agyBin)} models`] : ['models'];
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      let onAbort = null;
+      let child = null;
+      let stdoutBytes = 0;
+      let overflowed = false;
+      const chunks = [];
+      const decoder = new StringDecoder('utf8');
+
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (signal && onAbort) {
+          try {
+            signal.removeEventListener('abort', onAbort);
+          } catch {
+            // ignore
+          }
+          onAbort = null;
+        }
+      };
+
+      const forceKillChild = () => {
+        if (!child) return;
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        if (isWin && spawnImpl === spawn && Number.isInteger(child.pid) && child.pid > 0) {
+          try {
+            const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+              windowsHide: true,
+              stdio: 'ignore',
+            });
+            killer.on('error', () => {});
+            killer.unref?.();
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      const finish = (fn, value, { forceKill = false } = {}) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (forceKill) forceKillChild();
+        fn(value);
+      };
+
+      const fail = (message, { forceKill = true } = {}) => {
+        finish(reject, new Error(message), { forceKill });
+      };
+
+      if (signal && signal.aborted) {
+        fail('agy models aborted', { forceKill: false });
+        return;
+      }
+
+      try {
+        child = spawnImpl(cmd, args, {
+          env,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch {
+        fail('agy models failed to start', { forceKill: false });
+        return;
+      }
+
+      if (!child || typeof child !== 'object') {
+        fail('agy models failed to start', { forceKill: false });
+        return;
+      }
+
+      if (signal) {
+        onAbort = () => fail('agy models aborted', { forceKill: true });
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      timer = setTimeout(() => {
+        fail('agy models timed out', { forceKill: true });
+      }, budgetMs);
+      timer.unref?.();
+
+      // Drain stderr without retaining or surfacing it to avoid leaking account/proxy details.
+      child.stderr?.on?.('data', () => {});
+      child.stderr?.on?.('error', () => {});
+      child.stdout?.on?.('error', () => {});
+
+      child.stdout?.on?.('data', (chunk) => {
+        if (settled || overflowed) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+        stdoutBytes += buf.length;
+        if (stdoutBytes > AGY_MODELS_STDOUT_LIMIT_BYTES) {
+          overflowed = true;
+          fail('agy models output too large', { forceKill: true });
+          return;
+        }
+        chunks.push(decoder.write(buf));
+      });
+
+      child.on?.('error', (err) => {
+        const code = err && typeof err === 'object' ? err.code : '';
+        const msg = code === 'ENOENT' ? 'agy CLI not found' : 'agy models failed to start';
+        fail(msg, { forceKill: false });
+      });
+
+      child.on?.('close', (code) => {
+        if (settled) return;
+        if (typeof code === 'number' && code !== 0) {
+          fail(`agy models exited with code ${code}`, { forceKill: false });
+          return;
+        }
+        const stdout = chunks.join('') + decoder.end();
+        const models = normalizeAgyRunnerResult(stdout);
+        if (models.length === 0) {
+          fail('agy models returned no models', { forceKill: false });
+          return;
+        }
+        finish(resolve, { models }, { forceKill: false });
+      });
+    });
+  };
+}
+
 /**
  * Pure-ish controller shared by the Host routes and integration tests.
  * All filesystem work is under the supplied homeDir.
  */
-export function createBoard({
-  homeDir = homedir(),
-  quotaService,
-  quotaOptions = {},
-  getCredential,
-  discoverCatalog,
-  llm,
-  subagentModelSelection,
-  allowedWorkbuddyModels,
-  discoveryTimeoutMs = DEFAULT_DISCOVERY_TIMEOUT_MS,
-} = {}) {
+export function createBoard(boardOptions = {}) {
+  const {
+    homeDir = homedir(),
+    quotaService,
+    quotaOptions = {},
+    getCredential,
+    codexEnv,
+    runCodexLiveRead,
+    discoverCatalog,
+    llm,
+    subagentModelSelection,
+    allowedWorkbuddyModels,
+    discoveryTimeoutMs = DEFAULT_DISCOVERY_TIMEOUT_MS,
+    agyCliEnabled,
+    agyEnv,
+    agyBin,
+    agyBaseEnv,
+    agyPlatform,
+    agyEnvResolver,
+    agySpawnImpl,
+    runAgyModels,
+    agyModelsCacheTtlMs = DEFAULT_AGY_MODELS_CACHE_TTL_MS,
+    agyModelsRetryCooldownMs,
+    agyModelsTimeoutMs = DEFAULT_AGY_MODELS_TIMEOUT_MS,
+    agyModelsWaitMs = DEFAULT_AGY_MODELS_WAIT_MS,
+    now = Date.now,
+  } = boardOptions;
+
   const store = createPrefsStore({ homeDir });
   store.load();
   initialPrefs(store, homeDir);
@@ -588,6 +1133,60 @@ export function createBoard({
   const timeoutMs = Number.isFinite(discoveryTimeoutMs) && discoveryTimeoutMs > 0
     ? discoveryTimeoutMs
     : DEFAULT_DISCOVERY_TIMEOUT_MS;
+  const agyTtlMs = Number.isFinite(agyModelsCacheTtlMs) && agyModelsCacheTtlMs >= 0
+    ? agyModelsCacheTtlMs
+    : DEFAULT_AGY_MODELS_CACHE_TTL_MS;
+  const agyRetryCooldownMs = Number.isFinite(agyModelsRetryCooldownMs) && agyModelsRetryCooldownMs >= 0
+    ? agyModelsRetryCooldownMs
+    : Math.min(agyTtlMs, DEFAULT_AGY_MODELS_RETRY_COOLDOWN_MS);
+  const agyTimeoutMs = Number.isFinite(agyModelsTimeoutMs) && agyModelsTimeoutMs > 0
+    ? agyModelsTimeoutMs
+    : DEFAULT_AGY_MODELS_TIMEOUT_MS;
+  const agyWaitMs = Number.isFinite(agyModelsWaitMs) && agyModelsWaitMs >= 0
+    ? Math.min(agyModelsWaitMs, 1500)
+    : DEFAULT_AGY_MODELS_WAIT_MS;
+  const nowMs = typeof now === 'function' ? now : Date.now;
+
+  const hasIsolationOverrides = Object.hasOwn(boardOptions, 'homeDir')
+    || quotaService !== undefined
+    || llm !== undefined
+    || discoverCatalog !== undefined;
+  const useAgyCli = agyCliEnabled !== undefined
+    ? Boolean(agyCliEnabled)
+    : (runAgyModels !== undefined || agySpawnImpl !== undefined
+        ? runAgyModels !== null
+        : !hasIsolationOverrides);
+
+  const resolveEnvAndBin = typeof agyEnvResolver === 'function'
+    ? agyEnvResolver
+    : () => resolveAgyEnvAndBin({
+      homeDir,
+      baseEnv: agyBaseEnv,
+      platform: agyPlatform,
+      agyEnvOverride: agyEnv,
+      agyBinOverride: agyBin,
+    });
+
+  const agyCliRunner = !useAgyCli
+    ? null
+    : (typeof runAgyModels === 'function'
+        ? runAgyModels
+        : makeDefaultAgyModelsRunner({
+          resolveEnvAndBin,
+          timeoutMs: agyTimeoutMs,
+          ...(agySpawnImpl !== undefined ? { spawnImpl: agySpawnImpl } : {}),
+          ...(agyPlatform !== undefined ? { platform: agyPlatform } : {}),
+        }));
+
+  const agyCliCache = {
+    models: null,
+    updatedAt: 0,
+    lastAttemptAt: 0,
+    lastError: null,
+    inFlight: null,
+    abortController: null,
+  };
+
   const discoverFn = typeof discoverCatalog === 'function'
     ? discoverCatalog
     : (llm ? ({ signal, timeoutMs: budgetMs, allowedWorkbuddyIds }) => discoverFromLlm(llm, {
@@ -600,11 +1199,123 @@ export function createBoard({
   let inFlightDiscovery = null;
   let disposed = false;
 
-  async function resolveEffectiveCatalog() {
+  function triggerAgyCliRefresh({ force = false } = {}) {
+    if (disposed || !agyCliRunner) return null;
+    if (agyCliCache.inFlight) return agyCliCache.inFlight;
+    const cur = nowMs();
+    if (!force && agyCliCache.models && (cur - agyCliCache.updatedAt) < agyTtlMs) {
+      return Promise.resolve(agyCliCache.models);
+    }
+    if (
+      !force
+      && agyCliCache.lastAttemptAt > 0
+      && agyCliCache.lastAttemptAt > agyCliCache.updatedAt
+      && (cur - agyCliCache.lastAttemptAt) < agyRetryCooldownMs
+    ) {
+      return agyCliCache.models ? Promise.resolve(agyCliCache.models) : null;
+    }
+
+    const controller = new AbortController();
+    agyCliCache.abortController = controller;
+    agyCliCache.lastAttemptAt = cur;
+
+    const run = (async () => {
+      try {
+        const raw = await withTimeout(
+          Promise.resolve().then(() => agyCliRunner({
+            signal: controller.signal,
+            timeoutMs: agyTimeoutMs,
+          })),
+          agyTimeoutMs,
+          controller.signal,
+        );
+        if (disposed) return agyCliCache.models;
+        const folded = normalizeAgyRunnerResult(raw);
+        if (folded.length > 0) {
+          agyCliCache.models = folded;
+          agyCliCache.updatedAt = nowMs();
+          agyCliCache.lastError = null;
+          return folded;
+        }
+        agyCliCache.lastError = 'agy models returned no models';
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          try { controller.abort(); } catch { /* ignore */ }
+        }
+        if (!disposed) {
+          agyCliCache.lastError = safeMessage(err, 'agy models failed');
+        }
+      } finally {
+        if (agyCliCache.abortController === controller) {
+          agyCliCache.abortController = null;
+        }
+        if (agyCliCache.inFlight === run) {
+          agyCliCache.inFlight = null;
+        }
+      }
+      return agyCliCache.models;
+    })();
+
+    agyCliCache.inFlight = run;
+    // Refresh effective catalog & prefs in background once CLI probe finishes.
+    void run.then((models) => {
+      if (!disposed && Array.isArray(models) && models.length > 0) {
+        void syncCatalog({ skipAgyCli: true }).catch(() => {});
+      }
+    }).catch(() => {});
+    return run;
+  }
+
+  async function waitBrieflyForAgyCli(promise) {
+    if (!promise || agyWaitMs <= 0) return;
+    let timer = null;
+    try {
+      await Promise.race([
+        promise.catch(() => null),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, agyWaitMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
+  function reconcileAgainstCatalog(catalog) {
+    if (disposed) return store.get();
+    if (useAgyCli && !agyCliCache.models) {
+      const currentAgy = store.get().agy;
+      if (validPair('agy', currentAgy, CATALOG) && !validPair('agy', currentAgy, catalog)) {
+        const guarded = {
+          ...catalog,
+          providers: {
+            ...catalog.providers,
+            agy: publicCatalog(CATALOG).providers.agy,
+          },
+        };
+        return store.reconcile(guarded).prefs;
+      }
+    }
+    return store.reconcile(catalog).prefs;
+  }
+
+  async function resolveEffectiveCatalog({ force = false, skipAgyCli = false } = {}) {
     if (disposed) {
       return publicCatalog(CATALOG);
     }
-    if (!discoverFn) {
+    if (useAgyCli && !skipAgyCli) {
+      const cliTask = triggerAgyCliRefresh({ force });
+      if (cliTask && (!agyCliCache.models || force || (nowMs() - agyCliCache.updatedAt) >= agyTtlMs)) {
+        await waitBrieflyForAgyCli(cliTask);
+      }
+    }
+    if (disposed) {
+      return publicCatalog(CATALOG);
+    }
+
+    const hasCliModels = useAgyCli && Array.isArray(agyCliCache.models) && agyCliCache.models.length > 0;
+    if (!discoverFn && !hasCliModels) {
       if (allowedWorkbuddyModels === undefined && subagentModelSelection === undefined) {
         return publicCatalog(CATALOG);
       }
@@ -615,9 +1326,10 @@ export function createBoard({
       });
       return resolveFallbackCatalog(null, allowedWbIds);
     }
-    if (inFlightDiscovery) {
+    if (inFlightDiscovery && !hasCliModels) {
       return inFlightDiscovery;
     }
+
     const task = (async () => {
       const controller = new AbortController();
       const allowedWbIds = await resolveAllowedWorkbuddyIds({
@@ -626,22 +1338,50 @@ export function createBoard({
         timeoutMs,
         signal: controller.signal,
       });
-      try {
-        const raw = await withTimeout(
-          Promise.resolve().then(() => discoverFn({
-            baseCatalog: publicCatalog(CATALOG),
-            currentPrefs: store.get(),
-            signal: controller.signal,
+      let rawProviders = null;
+      if (discoverFn) {
+        try {
+          const raw = await withTimeout(
+            Promise.resolve().then(() => discoverFn({
+              baseCatalog: publicCatalog(CATALOG),
+              currentPrefs: store.get(),
+              signal: controller.signal,
+              timeoutMs,
+              allowedWorkbuddyIds: allowedWbIds,
+            })),
             timeoutMs,
-            allowedWorkbuddyIds: allowedWbIds,
-          })),
-          timeoutMs,
-          controller.signal,
-        );
-        if (disposed) {
-          return resolveFallbackCatalog(lastGoodCatalog, allowedWbIds);
+            controller.signal,
+          );
+          if (disposed) {
+            return resolveFallbackCatalog(lastGoodCatalog, allowedWbIds);
+          }
+          if (isObject(raw)) {
+            const inner = isObject(raw.providers) ? raw.providers : raw;
+            if (isObject(inner)) rawProviders = { ...inner };
+          }
+        } catch {
+          if (!controller.signal.aborted) {
+            try { controller.abort(); } catch { /* ignore */ }
+          }
+          // Fall back to last-good live catalog or static catalog below (still honoring CLI agy models).
         }
-        const { catalog, hasLiveData } = normalizeDiscoveredCatalog(raw, CATALOG, {
+      }
+
+      const cliModelsNow = useAgyCli && Array.isArray(agyCliCache.models) && agyCliCache.models.length > 0
+        ? agyCliCache.models
+        : null;
+
+      if (cliModelsNow) {
+        const baseForMerge = rawProviders
+          ? CATALOG
+          : resolveFallbackCatalog(lastGoodCatalog, allowedWbIds);
+        const mergedRaw = {
+          providers: {
+            ...(rawProviders || {}),
+            agy: { models: cliModelsNow, replaceModels: true },
+          },
+        };
+        const { catalog, hasLiveData } = normalizeDiscoveredCatalog(mergedRaw, baseForMerge, {
           allowedWorkbuddyIds: allowedWbIds,
         });
         if (hasLiveData) {
@@ -649,11 +1389,15 @@ export function createBoard({
           lastGoodCatalog = structuredClone(filteredCatalog);
           return filteredCatalog;
         }
-      } catch {
-        if (!controller.signal.aborted) {
-          try { controller.abort(); } catch { /* ignore */ }
+      } else if (rawProviders) {
+        const { catalog, hasLiveData } = normalizeDiscoveredCatalog({ providers: rawProviders }, CATALOG, {
+          allowedWorkbuddyIds: allowedWbIds,
+        });
+        if (hasLiveData) {
+          const filteredCatalog = filterCatalogWorkbuddy(catalog, allowedWbIds) || catalog;
+          lastGoodCatalog = structuredClone(filteredCatalog);
+          return filteredCatalog;
         }
-        // Fall back to last-good live catalog or static catalog below.
       }
       return resolveFallbackCatalog(lastGoodCatalog, allowedWbIds);
     })();
@@ -669,6 +1413,8 @@ export function createBoard({
     homeDir,
     getCredential: getCredential ?? (async () => undefined),
     ...quotaOptions,
+    ...(codexEnv !== undefined ? { codexEnv } : {}),
+    ...(runCodexLiveRead !== undefined ? { runCodexLiveRead } : {}),
   });
 
   async function quotaSnapshot({ force = false } = {}) {
@@ -703,9 +1449,9 @@ export function createBoard({
   async function getState({ force = false } = {}) {
     const [snapshot, catalog] = await Promise.all([
       quotaSnapshot({ force }),
-      resolveEffectiveCatalog(),
+      resolveEffectiveCatalog({ force }),
     ]);
-    const { prefs } = store.reconcile(catalog);
+    const prefs = reconcileAgainstCatalog(catalog);
     return {
       ok: true,
       prefs,
@@ -884,16 +1630,20 @@ export function createBoard({
     };
   }
 
-  async function syncCatalog() {
-    const catalog = await resolveEffectiveCatalog();
+  async function syncCatalog({ force = false, skipAgyCli = false } = {}) {
+    const catalog = await resolveEffectiveCatalog({ force, skipAgyCli });
     if (!disposed) {
-      store.reconcile(catalog);
+      reconcileAgainstCatalog(catalog);
     }
     return publicCatalog(catalog);
   }
 
   function dispose() {
     disposed = true;
+    if (agyCliCache.abortController) {
+      try { agyCliCache.abortController.abort(); } catch { /* ignore */ }
+      agyCliCache.abortController = null;
+    }
   }
 
   async function refreshQuota(provider) {
@@ -901,6 +1651,9 @@ export function createBoard({
       if (typeof provider !== 'string' || !QUOTA_PROVIDER_IDS.includes(provider)) {
         throw new BoardHttpError(400, 'INVALID_PROVIDER', 'Unknown quota provider');
       }
+    }
+    if (useAgyCli && (provider === undefined || provider === null || provider === 'agy')) {
+      triggerAgyCliRefresh({ force: true });
     }
     return quota.refresh(provider === undefined || provider === null ? {} : { provider });
   }
@@ -1055,16 +1808,192 @@ function withRouteErrors(handler) {
   };
 }
 
+const CODEX_SUBAGENT_PACKAGE = '@deepseek-ai/dsh-subagent-codex';
+const AGY_LINK_PACKAGES = ['dsh-agy-link', '@deepseek-ai/dsh-agy-link'];
+
+function unwrapConfigRef(ref) {
+  if (!ref || typeof ref !== 'object') return ref;
+  if (typeof ref.getSnapshot === 'function') return ref.getSnapshot();
+  if (typeof ref.get === 'function') return ref.get();
+  return ref;
+}
+
+function extractStringEnv(rawEnv) {
+  const resolved = unwrapConfigRef(rawEnv);
+  if (!isObject(resolved)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(resolved)) {
+    if (typeof k === 'string' && k !== '' && typeof v === 'string') {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function collectSyncedConfigObjects(synced) {
+  if (!synced || typeof synced !== 'object') return [];
+  const objs = [];
+  const push = (obj) => {
+    if (isObject(obj)) objs.push(obj);
+  };
+  push(synced);
+  push(synced.value);
+  push(synced.config);
+  const whole = unwrapConfigRef(synced);
+  if (isObject(whole) && whole !== synced) {
+    push(whole);
+    push(whole.value);
+    push(whole.config);
+  }
+  return objs;
+}
+
+function resolvePackageConfigCandidates(ctx, packageNames, configServiceOverride) {
+  const candidates = [];
+  const names = new Set(Array.isArray(packageNames) ? packageNames : [packageNames]);
+
+  try {
+    const configSvc = configServiceOverride !== undefined
+      ? configServiceOverride
+      : (typeof ctx?.get === 'function' ? ctx.get('config') : undefined);
+    if (configSvc && typeof configSvc.resolveConfigByPackage === 'function') {
+      for (const pkg of names) {
+        const synced = configSvc.resolveConfigByPackage(pkg);
+        if (synced && typeof synced === 'object') {
+          candidates.push({ kind: 'synced', synced });
+        }
+      }
+    }
+  } catch {
+    // Fall through to other Host config services.
+  }
+
+  try {
+    const configEditor = typeof ctx?.get === 'function' ? ctx.get('configEditor') : undefined;
+    if (configEditor && typeof configEditor.configuration === 'function') {
+      const rows = configEditor.configuration();
+      if (Array.isArray(rows)) {
+        for (const row of rows) {
+          const entry = row && row.entry;
+          if (!entry || entry.disabled || !names.has(entry.options?.name)) continue;
+          candidates.push({
+            kind: 'editorRow',
+            entryConfig: entry.fiber?.config ?? entry.options?.config,
+            inherited: row.inherited,
+            override: row.override,
+          });
+        }
+      }
+    }
+    if (configEditor && typeof configEditor.entries === 'function') {
+      const entries = configEditor.entries();
+      if (Array.isArray(entries)) {
+        for (const entry of entries) {
+          if (!entry || entry.disabled || !names.has(entry.options?.name)) continue;
+          candidates.push({
+            kind: 'entry',
+            entryConfig: entry.fiber?.config ?? entry.options?.config,
+          });
+        }
+      }
+    }
+  } catch {
+    // Fall through.
+  }
+
+  try {
+    const loader = typeof ctx?.get === 'function' ? ctx.get('loader') : undefined;
+    if (loader && typeof loader.entries === 'function') {
+      for (const entry of loader.entries()) {
+        if (!entry || entry.disabled || !names.has(entry.options?.name)) continue;
+        candidates.push({
+          kind: 'entry',
+          entryConfig: entry.fiber?.config ?? entry.options?.config,
+        });
+      }
+    }
+  } catch {
+    // Fall back to process.env / pool.json.
+  }
+
+  return candidates;
+}
+
+function resolveAgyLinkConfig(ctx, configServiceOverride) {
+  const result = { agyBin: '', proxyUrl: '' };
+  const applyObj = (raw) => {
+    const obj = unwrapConfigRef(raw);
+    if (!isObject(obj)) return;
+    if (!result.agyBin && typeof obj.agyBin === 'string' && obj.agyBin.trim()) {
+      result.agyBin = obj.agyBin.trim();
+    }
+    if (!result.proxyUrl && typeof obj.proxyUrl === 'string' && obj.proxyUrl.trim()) {
+      result.proxyUrl = obj.proxyUrl.trim();
+    }
+  };
+
+  for (const candidate of resolvePackageConfigCandidates(ctx, AGY_LINK_PACKAGES, configServiceOverride)) {
+    if (candidate.kind === 'synced') {
+      for (const obj of collectSyncedConfigObjects(candidate.synced)) {
+        applyObj(obj);
+      }
+    } else if (candidate.kind === 'editorRow') {
+      applyObj(candidate.entryConfig);
+      applyObj(candidate.override);
+      applyObj(candidate.inherited);
+    } else {
+      applyObj(candidate.entryConfig);
+    }
+    if (result.agyBin && result.proxyUrl) break;
+  }
+  return result;
+}
+
+function extractEnvFromSyncedConfig(synced) {
+  for (const obj of collectSyncedConfigObjects(synced)) {
+    const parsed = extractStringEnv(obj.env);
+    if (parsed !== null) return parsed;
+  }
+  return null;
+}
+
+/**
+ * Resolve the Codex subagent environment (e.g. proxy env vars) from DSH's
+ * `@deepseek-ai/dsh-subagent-codex` configuration without hardcoding ports.
+ */
+export function resolveCodexEnv(ctx, configServiceOverride) {
+  for (const candidate of resolvePackageConfigCandidates(ctx, CODEX_SUBAGENT_PACKAGE, configServiceOverride)) {
+    if (candidate.kind === 'synced') {
+      const env = extractEnvFromSyncedConfig(candidate.synced);
+      if (env) return env;
+    } else if (candidate.kind === 'editorRow') {
+      const effectiveEnv = extractStringEnv(candidate.entryConfig?.env);
+      if (effectiveEnv) return effectiveEnv;
+      const inheritedEnv = extractStringEnv(candidate.inherited?.env) || {};
+      const overrideEnv = extractStringEnv(candidate.override?.env) || {};
+      if (Object.keys(inheritedEnv).length > 0 || Object.keys(overrideEnv).length > 0) {
+        return { ...inheritedEnv, ...overrideEnv };
+      }
+    } else {
+      const env = extractStringEnv(candidate.entryConfig?.env);
+      if (env) return env;
+    }
+  }
+  return undefined;
+}
+
 export const inject = ['webServer'];
 
 /**
  * Cordis entry point.
  */
 export function apply(ctx, config = {}) {
+  const configOverride = config && typeof config === 'object' ? config.config : undefined;
   const options = {
     getCredential: (name) => resolveCredential(ctx, name),
     llm: () => (typeof ctx.get === 'function' ? ctx.get('llm') : undefined),
     subagentModelSelection: () => (typeof ctx.get === 'function' ? ctx.get('subagentModelSelection') : undefined),
+    codexEnv: () => resolveCodexEnv(ctx, configOverride),
   };
   // These optional overrides are mainly useful for isolated integration tests;
   // the bundle's cordis.patch.yml passes no config.
@@ -1072,6 +2001,12 @@ export function apply(ctx, config = {}) {
     if (typeof config.homeDir === 'string' && config.homeDir) options.homeDir = config.homeDir;
     if (config.quotaService && typeof config.quotaService === 'object') options.quotaService = config.quotaService;
     if (config.quotaOptions && typeof config.quotaOptions === 'object') options.quotaOptions = config.quotaOptions;
+    if (config.codexEnv !== undefined) {
+      options.codexEnv = config.codexEnv;
+    } else if (config.quotaOptions && typeof config.quotaOptions === 'object' && config.quotaOptions.codexEnv !== undefined) {
+      options.codexEnv = config.quotaOptions.codexEnv;
+    }
+    if (config.runCodexLiveRead !== undefined) options.runCodexLiveRead = config.runCodexLiveRead;
     if (typeof config.discoverCatalog === 'function') options.discoverCatalog = config.discoverCatalog;
     if (config.llm !== undefined) options.llm = config.llm;
     if (config.subagentModelSelection !== undefined) options.subagentModelSelection = config.subagentModelSelection;
@@ -1079,7 +2014,50 @@ export function apply(ctx, config = {}) {
     if (Number.isFinite(config.discoveryTimeoutMs) && config.discoveryTimeoutMs > 0) {
       options.discoveryTimeoutMs = config.discoveryTimeoutMs;
     }
+    if (config.agyCliEnabled !== undefined) options.agyCliEnabled = Boolean(config.agyCliEnabled);
+    if (config.agyEnv !== undefined) options.agyEnv = config.agyEnv;
+    if (typeof config.agyBin === 'string' && config.agyBin) options.agyBin = config.agyBin;
+    if (config.agyBaseEnv !== undefined) options.agyBaseEnv = config.agyBaseEnv;
+    if (typeof config.agyPlatform === 'string' && config.agyPlatform) options.agyPlatform = config.agyPlatform;
+    if (config.agySpawnImpl !== undefined) options.agySpawnImpl = config.agySpawnImpl;
+    if (config.runAgyModels !== undefined) options.runAgyModels = config.runAgyModels;
+    if (Number.isFinite(config.agyModelsCacheTtlMs) && config.agyModelsCacheTtlMs >= 0) {
+      options.agyModelsCacheTtlMs = config.agyModelsCacheTtlMs;
+    }
+    if (Number.isFinite(config.agyModelsRetryCooldownMs) && config.agyModelsRetryCooldownMs >= 0) {
+      options.agyModelsRetryCooldownMs = config.agyModelsRetryCooldownMs;
+    }
+    if (Number.isFinite(config.agyModelsTimeoutMs) && config.agyModelsTimeoutMs > 0) {
+      options.agyModelsTimeoutMs = config.agyModelsTimeoutMs;
+    }
+    if (Number.isFinite(config.agyModelsWaitMs) && config.agyModelsWaitMs >= 0) {
+      options.agyModelsWaitMs = config.agyModelsWaitMs;
+    }
+    if (typeof config.now === 'function') options.now = config.now;
   }
+
+  const hasTestIsolationOverrides = Boolean(
+    config && typeof config === 'object' && (
+      config.homeDir !== undefined
+      || config.quotaService !== undefined
+      || config.llm !== undefined
+      || config.discoverCatalog !== undefined
+    ),
+  );
+  if (options.agyCliEnabled === undefined && options.runAgyModels === undefined && options.agySpawnImpl === undefined) {
+    options.agyCliEnabled = !hasTestIsolationOverrides;
+  }
+
+  options.agyEnvResolver = () => resolveAgyEnvAndBin({
+    ctx,
+    configService: configOverride,
+    homeDir: options.homeDir ?? homedir(),
+    baseEnv: options.agyBaseEnv ?? process.env,
+    platform: options.agyPlatform ?? process.platform,
+    agyEnvOverride: options.agyEnv,
+    agyBinOverride: options.agyBin,
+  });
+
   const board = createBoard(options);
   if (typeof ctx.effect === 'function') {
     try {
@@ -1088,6 +2066,20 @@ export function apply(ctx, config = {}) {
   }
   // Best-effort non-blocking warmup so systemPrompt reflects live capabilities even before GET /state.
   void board.syncCatalog().catch(() => {});
+
+  // Refresh effective catalog when DSH llm adapters (e.g. dsh-agy-link boot probe or account switch) update.
+  if (typeof ctx.on === 'function') {
+    try {
+      const off = ctx.on('llm/adapters-updated', () => {
+        void board.syncCatalog().catch(() => {});
+      });
+      if (typeof off === 'function' && typeof ctx.effect === 'function') {
+        ctx.effect(() => off);
+      }
+    } catch {
+      // Event subscription is best-effort; GET /state and POST /prefs still query live.
+    }
+  }
 
   // Register the dynamic prompt section when the service is present.
   try {

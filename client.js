@@ -91,6 +91,9 @@ window.__ModuleLoader__.load({
         'quota.lastSuccess': '上次成功 {time}',
         'quota.stale': '缓存/陈旧',
         'quota.errorTag': '异常',
+        'quota.pastReset': '已过重置时间',
+        'quota.sourceLive': '实时',
+        'quota.sourceLocal': '本地缓存',
         'quota.empty': '暂无额度数据',
         'quota.creditsUnit': '积分',
         'quota.unavailable': '额度暂不可用',
@@ -161,6 +164,9 @@ window.__ModuleLoader__.load({
         'quota.lastSuccess': 'Last ok {time}',
         'quota.stale': 'Stale',
         'quota.errorTag': 'Error',
+        'quota.pastReset': 'Past reset',
+        'quota.sourceLive': 'Live',
+        'quota.sourceLocal': 'Local',
         'quota.empty': 'No quota data',
         'quota.creditsUnit': 'credits',
         'quota.unavailable': 'Quota unavailable',
@@ -884,6 +890,35 @@ window.__ModuleLoader__.load({
       const minutes = Math.max(0, Math.round((now - Date.parse(sample.dataUpdatedAt)) / 60000));
       const warning = sample.dataStale ? tr('agy.stale') + ' · ' + tr('agy.age', { minutes }) : '';
       return { label, warning };
+    }
+
+    function hasExpiredWindowReset(sample, now = Date.now()) {
+      const wins = Array.isArray(sample && sample.windows) ? sample.windows : [];
+      for (const w of wins) {
+        if (!w || typeof w.resetsAt !== 'string' || !w.resetsAt) continue;
+        const ms = Date.parse(w.resetsAt);
+        if (Number.isFinite(ms) && ms <= now) return true;
+      }
+      return false;
+    }
+
+    function codexSourceText(sample, tr, now = Date.now()) {
+      const time = formatTimeShort(sample && sample.dataUpdatedAt, new Date(now));
+      const label = time ? tr('agy.asOf', { time }) : tr('agy.unknown');
+      const pastReset = hasExpiredWindowReset(sample, now);
+      const isStale = Boolean(sample && (sample.dataStale || sample.stale)) || pastReset;
+      if (!time) {
+        const warning = isStale
+          ? (pastReset ? tr('agy.stale') + ' · ' + tr('quota.pastReset') : tr('agy.stale'))
+          : '';
+        return { label, warning };
+      }
+      if (!isStale) return { label, warning: '' };
+      if (pastReset) {
+        return { label, warning: tr('agy.stale') + ' · ' + tr('quota.pastReset') };
+      }
+      const minutes = Math.max(0, Math.round((now - Date.parse(sample.dataUpdatedAt)) / 60000));
+      return { label, warning: tr('agy.stale') + ' · ' + tr('agy.age', { minutes }) };
     }
 
     function formatTimeSec(isoOrMs) {
@@ -2288,6 +2323,16 @@ window.__ModuleLoader__.load({
           );
         };
 
+        const renderCodexSource = (item) => {
+          const { label, warning } = codexSourceText(item, t);
+          return h(
+            'div',
+            { className: 'sb-agy-source sb-qcard-meta' },
+            h('span', null, label),
+            warning ? h('span', { className: 'sb-badge sb-badge-warn' }, warning) : null
+          );
+        };
+
         const renderQuotaCard = (item) => {
           const mode = item.id === 'agy' ? 'remaining' : 'used';
           const titleKey = 'provider.' + item.id;
@@ -2299,6 +2344,8 @@ window.__ModuleLoader__.load({
           const hasWindows = Array.isArray(item.windows) && item.windows.length > 0;
           const hasCredits =
             item.credits && typeof item.credits.balance === 'number' && Number.isFinite(item.credits.balance);
+          const showCodexSource =
+            item.id === 'codex' && (hasWindows || item.dataUpdatedAt !== undefined || item.dataStale !== undefined);
 
           return h(
             'div',
@@ -2311,6 +2358,13 @@ window.__ModuleLoader__.load({
                 'span',
                 { className: 'sb-qcard-tags' },
                 item.plan ? h('span', { className: 'sb-badge sb-badge-idle' }, String(item.plan)) : null,
+                item.id === 'codex' && item.dataSource
+                  ? h(
+                      'span',
+                      { className: 'sb-badge sb-badge-idle' },
+                      t(item.dataSource === 'live' ? 'quota.sourceLive' : 'quota.sourceLocal')
+                    )
+                  : null,
                 item.ok === false
                   ? h(
                       'span',
@@ -2331,6 +2385,7 @@ window.__ModuleLoader__.load({
                 )
               : null,
             item.id === 'agy' && !hasAccounts ? renderAgySource(item, null) : null,
+            showCodexSource ? renderCodexSource(item) : null,
             hasAccounts && agySync?.status === 'updated' && !agySync.id
               ? h('span', { role: 'status', className: 'sb-qcard-meta' }, t('agy.updated'))
               : null,
@@ -2487,6 +2542,7 @@ window.__ModuleLoader__.load({
         createTranslator,
         fetchJson,
         agySourceText,
+        codexSourceText,
         syncAgyQuota,
         isConflictError,
         getModelEntry,

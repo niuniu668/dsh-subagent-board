@@ -190,10 +190,15 @@ function buildService(opts = {}) {
     fetchImpl,
     getCredential,
     runWorkbuddy,
+    runCodexLiveRead,
+    codexEnv,
     env,
     cacheTtlMs,
     timeoutMs,
+    codexLiveTimeoutMs,
+    codexMaxAgeMs,
     useDefaultWorkbuddy = false,
+    useDefaultCodexLive = false,
   } = opts;
   return createQuotaService({
     homeDir: home,
@@ -201,9 +206,13 @@ function buildService(opts = {}) {
     fetchImpl: fetchImpl || forbidFetch,
     getCredential,
     runWorkbuddy: useDefaultWorkbuddy ? undefined : (runWorkbuddy || stubWbSignedOut),
+    runCodexLiveRead: useDefaultCodexLive ? undefined : (runCodexLiveRead === undefined ? null : runCodexLiveRead),
+    codexEnv,
     env: env || {},
     cacheTtlMs: cacheTtlMs === undefined ? 60000 : cacheTtlMs,
     timeoutMs: timeoutMs === undefined ? 2000 : timeoutMs,
+    codexLiveTimeoutMs,
+    codexMaxAgeMs,
   });
 }
 
@@ -300,7 +309,8 @@ test('四家成功解析：固定顺序、标签、数值、ISO 时间与字段�
     assert.deepEqual(
       Object.keys(item).sort(),
       ['accounts', 'credits', 'error', 'id', 'label', 'lastSuccessAt', 'ok', 'plan', 'stale', 'updatedAt', 'windows',
-        ...(item.id === 'agy' ? ['dataUpdatedAt', 'dataStale'] : [])].sort(),
+        ...(item.id === 'agy' ? ['dataUpdatedAt', 'dataStale'] : []),
+        ...(item.id === 'codex' ? ['dataUpdatedAt', 'dataStale', 'dataSource'] : [])].sort(),
     );
   }
   assert.equal(f.counts.fetch, 1);

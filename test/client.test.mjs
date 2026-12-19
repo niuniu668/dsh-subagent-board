@@ -937,3 +937,175 @@ test('rendered UI: wb effort select only renders [high] for hy4flash and [low, h
     ['low', 'high', 'max']
   );
 });
+
+test('codexSourceText formats source time, past-reset warning, age warning, and unknown sample safely', () => {
+  const h = loadClientModule().factory(createFakeReact().fakeRequire).__test;
+  const zh = h.createTranslator({ current: 'zh' });
+  const en = h.createTranslator({ current: 'en' });
+
+  const sampleTime = new Date(2026, 11, 18, 16, 10);
+  const now = sampleTime.getTime() + 192 * 60000; // 19:22
+  const pastReset = new Date(sampleTime.getTime() + 85 * 60000).toISOString(); // 17:35
+  const futureReset = new Date(now + 3 * 3600_000).toISOString();
+
+  // Past reset -> clear past-reset stale warning
+  const stalePastReset = {
+    id: 'codex',
+    dataUpdatedAt: sampleTime.toISOString(),
+    dataStale: true,
+    windows: [{ id: 'primary', name: '5h', usedPercent: 95, resetsAt: pastReset }],
+  };
+  assert.equal(h.codexSourceText(stalePastReset, zh, now).label, '数据截至 16:10');
+  assert.equal(h.codexSourceText(stalePastReset, zh, now).warning, '数据可能已过期 · 已过重置时间');
+  assert.equal(h.codexSourceText(stalePastReset, en, now).warning, 'Stale · Past reset');
+
+  // Stale by age without past reset
+  const staleAge = {
+    id: 'codex',
+    dataUpdatedAt: sampleTime.toISOString(),
+    dataStale: true,
+    windows: [{ id: 'primary', name: '5h', usedPercent: 20, resetsAt: futureReset }],
+  };
+  assert.equal(h.codexSourceText(staleAge, zh, now).warning, '数据可能已过期 · 约 192 分钟前');
+  assert.equal(h.codexSourceText(staleAge, en, now).warning, 'Stale · 192 min old');
+
+  // Fresh live sample -> no warning
+  const freshLive = {
+    id: 'codex',
+    dataUpdatedAt: new Date(now).toISOString(),
+    dataStale: false,
+    windows: [{ id: 'primary', name: '5h', usedPercent: 0, resetsAt: futureReset }],
+  };
+  assert.equal(h.codexSourceText(freshLive, zh, now).warning, '');
+  assert.equal(h.codexSourceText(freshLive, en, now).warning, '');
+
+  // Unknown timestamp never crashes; stale flag still surfaces warning
+  assert.equal(h.codexSourceText({}, zh, now).label, '采样时间未知');
+  assert.equal(h.codexSourceText({}, zh, now).warning, '');
+  assert.equal(h.codexSourceText({ dataUpdatedAt: null, dataStale: true }, en, now).warning, 'Stale');
+});
+
+test('rendered codex card shows stale warning for expired snapshot and updates via Refresh (including live fallback error)', async () => {
+  const { publicCatalog, defaultPrefs } = await import('../lib/catalog.js');
+  const staleSampleTime = new Date(Date.now() - 3 * 3600_000).toISOString();
+  const pastReset = new Date(Date.now() - 60_000).toISOString();
+  const futureReset = new Date(Date.now() + 4 * 3600_000).toISOString();
+
+  const staleCodexItem = {
+    id: 'codex',
+    label: 'Codex',
+    ok: true,
+    stale: false,
+    plan: 'plus',
+    dataSource: 'local',
+    dataUpdatedAt: staleSampleTime,
+    dataStale: true,
+    windows: [
+      { id: 'primary', name: '5h', usedPercent: 95, remainingPercent: 5, resetsAt: pastReset },
+      { id: 'secondary', name: '7d', usedPercent: 15, remainingPercent: 85, resetsAt: futureReset },
+    ],
+    credits: null,
+    accounts: null,
+    error: null,
+  };
+  const liveCodexItem = {
+    ...staleCodexItem,
+    dataSource: 'live',
+    dataUpdatedAt: new Date().toISOString(),
+    dataStale: false,
+    windows: [
+      { id: 'primary', name: '5h', usedPercent: 0, remainingPercent: 100, resetsAt: futureReset },
+      { id: 'secondary', name: '7d', usedPercent: 16, remainingPercent: 84, resetsAt: futureReset },
+    ],
+  };
+  const fallbackErrItem = {
+    ...staleCodexItem,
+    ok: false,
+    stale: true,
+    dataStale: true,
+    error: 'Codex live quota check timed out',
+  };
+
+  const baseState = { ok: true, prefs: defaultPrefs(), options: publicCatalog(), quota: { items: [staleCodexItem] } };
+  let callNum = 0;
+  const sandbox = {
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    async fetch(url) {
+      callNum += 1;
+      const body = callNum === 1
+        ? baseState
+        : callNum === 2
+        ? { ok: true, quota: { items: [liveCodexItem] } }
+        : { ok: true, quota: { items: [fallbackErrItem] } };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+    },
+  };
+  const mod = loadClientModule(sandbox);
+  const hooks = [], effects = [];
+  let pos;
+  const react = {
+    ...createFakeReact().fakeRequire('react'),
+    createElement: (type, props, ...children) => ({ type, props, children: children.flat(Infinity) }),
+    useState(init) {
+      const i = pos++;
+      if (!(i in hooks)) hooks[i] = typeof init === 'function' ? init() : init;
+      return [hooks[i], (next) => { hooks[i] = typeof next === 'function' ? next(hooks[i]) : next; }];
+    },
+    useRef(init) { return hooks[pos++] ??= { current: init }; },
+    useEffect(fn) { effects.push(fn); },
+  };
+  let Board;
+  mod.factory(() => react).apply({
+    locale: { current: 'en' },
+    slots: { inject(_s, fn) { fn(); }, register(_m, c) { Board = c; } },
+  });
+  function render() {
+    pos = 0;
+    const nodes = [];
+    function visit(node) {
+      if (node && typeof node === 'object') {
+        nodes.push(node);
+        if (Array.isArray(node.children)) node.children.forEach(visit);
+      }
+    }
+    visit(Board());
+    return {
+      button: (text) => nodes.find((n) => n.type === 'button' && n.children.includes(text)).props,
+      has: (text) => nodes.some((n) => n.children.some((x) => typeof x === 'string' && x.includes(text))),
+    };
+  }
+
+  render();
+  const cleanups = effects.map((fn) => fn()).filter(Boolean);
+  await tick();
+
+  // Initial render shows stale local snapshot warning
+  const ui1 = render();
+  assert.ok(ui1.has('Data as of'));
+  assert.ok(ui1.has('Local'));
+  assert.ok(ui1.has('Stale · Past reset'));
+  assert.ok(ui1.has('95% used'));
+
+  // Clicking Refresh invokes POST /refresh and updates to fresh live 0%/16%
+  ui1.button('Refresh').onClick();
+  await tick();
+  const ui2 = render();
+  assert.ok(ui2.has('Live'));
+  assert.ok(ui2.has('0% used'));
+  assert.ok(ui2.has('16% used'));
+  assert.equal(ui2.has('Stale · Past reset'), false);
+
+  // If live refresh fails with local fallback, error + Stale badge + fallback windows show cleanly
+  ui2.button('Refresh').onClick();
+  await tick();
+  const ui3 = render();
+  assert.ok(ui3.has('Codex live quota check timed out'));
+  assert.ok(ui3.has('Stale'));
+  assert.ok(ui3.has('95% used'));
+
+  cleanups.forEach((fn) => fn());
+});

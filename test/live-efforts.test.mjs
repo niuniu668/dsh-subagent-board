@@ -131,7 +131,11 @@ test('2) live llm discovery (listModels + resolveModelInfo) drives options dynam
         return wbModels.map((m) => ({ provider: 'workbuddy', id: m.id, name: m.name }));
       }
       if (provider === 'antigravity') {
-        return [{ provider: 'antigravity', id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }];
+        return [
+          { provider: 'antigravity', id: 'gemini-4-hydrogen', name: 'Gemini Hydrogen' },
+          { provider: 'antigravity', id: 'gemini-4-neon', name: 'Gemini Neon' },
+          { provider: 'antigravity', id: 'gemini-helium', name: 'Gemini Helium' },
+        ];
       }
       return [];
     },
@@ -149,11 +153,11 @@ test('2) live llm discovery (listModels + resolveModelInfo) drives options dynam
           },
         };
       }
-      if (provider === 'antigravity' && modelId === 'gemini-4-hydrogen') {
+      if (provider === 'antigravity' && ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-helium'].includes(modelId)) {
         return {
           provider: 'antigravity',
-          id: 'gemini-4-hydrogen',
-          name: 'Gemini 4 Hydrogen',
+          id: modelId,
+          name: modelId,
           reasoning: {
             efforts: ['low', 'medium', 'high', 'xhigh'].map((id) => ({ id, name: id })),
             defaultEffort: 'high',
@@ -183,9 +187,10 @@ test('2) live llm discovery (listModels + resolveModelInfo) drives options dynam
     assert.deepEqual(effortsForModel('wb', 'tiny-low-only', res1.json.options), ['low']);
     assert.equal(defaultEffortForModel('wb', 'tiny-low-only', res1.json.options), 'low');
 
-    // Merged antigravity capabilities restrict gemini-4-hydrogen while preserving static agy models
+    // Live antigravity capabilities replace agy lineup and attach real per-model efforts (including gemini-helium)
     assert.deepEqual(effortsForModel('agy', 'gemini-4-hydrogen', res1.json.options), ['low', 'medium', 'high', 'xhigh']);
     assert.ok(res1.json.options.providers.agy.models.some((m) => m.id === 'gemini-4-neon'));
+    assert.ok(res1.json.options.providers.agy.models.some((m) => m.id === 'gemini-helium'));
 
     // Dynamic update: drop 'max' from deepseek-v4.1-flash and add a new model
     wbModels = [

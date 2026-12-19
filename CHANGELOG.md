@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.2.0 (2026-12-19)
+
+Incremental public release of `@local/dsh-subagent-board` on top of v0.1.0. Installation remains GitHub/local-directory based; no npm package is published in this release.
+
+### Features
+- **Codex 实时额度刷新 / live Codex quota refresh**: the quota adapter now calls `codex app-server --stdio` JSON-RPC `account/rateLimits/read` when the local rollout is missing/stale or the user refreshes. It maps `primary`→5h and `secondary`→7d, exposes `dataUpdatedAt` / `dataSource` / `dataStale`, strips account/credit fields, bounds stdout and child lifetime, and falls back safely to the local snapshot. `index.js` resolves proxy env from the installed `@deepseek-ai/dsh-subagent-codex` configuration without hardcoding ports; the client shows source labels, freshness and past-reset warnings.
+- **agy 模型目录动态刷新 / dynamic agy model catalog**: the Host parses and folds `agy models` CLI output in a non-blocking, 5-minute cached probe (20s timeout, 30s retry cooldown, deduplicated, disposable), resolves `agyBin` / `proxyUrl` from `dsh-agy-link` config or pool without hardcoded ports, and treats the CLI result as the authoritative 8-model catalog (including `gemini-helium`, efforts `low/medium/high/xhigh`, default `high`). Latest-good snapshots survive outages/TTL refresh; pre-CLI fallbacks keep `llm` and static results from overwriting saved Helium preferences.
+- Static fallback catalog and docs updated for the 8-model agy roster and Helium; live per-model effort validation continues to reject unsupported selections such as `gemini-helium/max`.
+
+### Tests and fixes
+- Added `test/codex-live-quota.test.mjs` (6 cases) and `test/agy-model-list.test.mjs` (10 cases), plus new client/quotas/live-efforts coverage. Fixed stale Codex rollout percentages being shown indefinitely and stale `dsh-agy-link` catalogs hiding newly available agy models.
+- Verification: `node --test test/*.test.mjs` **111/111 passing**; `node --check index.js client.js lib/*.js` and `git diff --check` passed. Live read-only probes from v0.1.0 follow-up work confirmed Codex `dataSource=live`, fresh 5h/7d values and an 8-model agy catalog; GUI rendering was not screenshot-verified.
+
 ## v0.1.0 (2026-12-18)
 
 Initial public release of `@local/dsh-subagent-board` for DeepSeek Harness (`^0.3.0-rc.4`).
