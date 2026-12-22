@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const AUTO_REFRESH_MS = 90000;
     const AGY_POLL_MS = 1750;
     const AGY_SYNC_TIMEOUT_MS = 33000;
-    const PROVIDER_ORDER = ['agy', 'codex', 'wb'];
+    const PROVIDER_ORDER = ['agy', 'codex', 'wb', 'opencode'];
     const QUOTA_ORDER = ['opencode-go', 'agy', 'codex', 'workbuddy'];
 
     const ENDPOINTS = {
@@ -48,6 +48,27 @@ window.__ModuleLoader__.load({
         'prefs.title': '默认子代理配置',
         'prefs.modelLabel': '{provider} 模型',
         'prefs.effortLabel': '{provider} 思考档位',
+        'prefs.effortDefault': '默认',
+        'prefs.effortAcpManaged': '由 ACP 托管',
+        'prefs.effortAcpManagedTitle': '思考档位由 OpenCode ACP 会话侧自行决定；subagent_opencode 与 dsh-opencode-acp 均不提供 effort 配置项，也不接受 model/effort 参数。',
+        'opencode.contextLabel': '上下文 {size}',
+        'opencode.contextUnknown': '上下文未知',
+        'opencode.contextTitle': '来自 OpenCode 模型目录的参考上下文容量（仅供展示，不影响压缩预算）。',
+        'opencode.contextTitleWithMax': '上下文窗口 {window}，默认最大输出 {max}（来自 OpenCode 模型目录的参考值，仅供展示，不影响压缩预算）。',
+        'opencode.region.direct': '大陆直连',
+        'opencode.region.overseas': '需海外网络',
+        'opencode.region.restricted': '地区受限',
+        'opencode.region.unknown': '地区未知',
+        'opencode.region.defaultTitle': '服务托管/地区说明请查阅 OpenCode Console 文档（opencode.ai/docs/console/models/，原 /docs/zen 重定向至此）。',
+        'opencode.hosting.usEu': '官方说明：模型托管于美国与欧盟（US & EU）。',
+        'opencode.data.noTrainZdr': '不训练 · 零保留',
+        'opencode.data.noTrainRetained': '不训练 · 有保留',
+        'opencode.data.feedback': '收集反馈',
+        'opencode.data.mayTrain': '可能用于训练',
+        'opencode.data.unknown': '数据政策未知',
+        'opencode.data.defaultTitle': '数据保留与训练政策请查阅 OpenCode Console 文档（opencode.ai/docs/console/models/）；免费模型可能存在例外。',
+        'opencode.meta.source': '来源：{url}',
+        'opencode.meta.checked': '核对日期：{date}',
         'prefs.save': '保存更改',
         'prefs.saving': '保存中…',
         'prefs.reset': '还原',
@@ -57,9 +78,12 @@ window.__ModuleLoader__.load({
         'prefs.savedCodexBackup': '已保存（Codex 已备份至 {backup}）',
         'prefs.saveError': '保存失败：{message}',
         'prefs.codexReadError': 'Codex 全局配置读取异常：{message}',
+        'prefs.opencodeReadError': 'OpenCode 配置读取异常：{message}',
+        'prefs.savedOpencodeDiskOnly': '偏好与配置文件已落盘；若未热更新，请重启 DSH 或在 OpenCode 委派页点击保存。',
         'note.agy': '通过系统提示词注入 agy_ask 默认参数（当前对话覆盖除外）。',
         'note.codex': '全局生效，保存变更前自动备份 ~/.codex/config.toml。',
         'note.wb': '通过系统提示词注入 WorkBuddy 子代理默认参数。',
+        'note.opencode': '模型写入 ~/.dsh/opencode-acp/settings.json 并同步到运行中的 dsh-opencode-acp；系统提示词指导使用 subagent_opencode（无 model/effort 参数）。档位由 OpenCode ACP 会话托管；上下文、地区与数据政策为只读参考。',
         'quota.title': '各平台额度',
         'agy.asOf': '数据截至 {time}',
         'agy.unknown': '采样时间未知',
@@ -97,9 +121,11 @@ window.__ModuleLoader__.load({
         'quota.empty': '暂无额度数据',
         'quota.creditsUnit': '积分',
         'quota.unavailable': '额度暂不可用',
+        'quota.wbAuth401': '上游网关 401（登录态可能已失效），请在 WorkBuddy 客户端重新登录后刷新',
         'quota.summary.loading': '额度加载中…',
         'quota.summary.error': '额度读取失败',
         'provider.opencode-go': 'OpenCode Go',
+        'provider.opencode': 'OpenCode',
         'provider.agy': 'agy',
         'provider.codex': 'Codex',
         'provider.workbuddy': 'WorkBuddy',
@@ -121,6 +147,27 @@ window.__ModuleLoader__.load({
         'prefs.title': 'Default Subagent Preferences',
         'prefs.modelLabel': '{provider} model',
         'prefs.effortLabel': '{provider} reasoning effort',
+        'prefs.effortDefault': 'Default',
+        'prefs.effortAcpManaged': 'Managed by ACP',
+        'prefs.effortAcpManagedTitle': 'Reasoning effort is chosen by the OpenCode ACP session; neither subagent_opencode nor dsh-opencode-acp exposes an effort option or accepts model/effort parameters.',
+        'opencode.contextLabel': 'Context {size}',
+        'opencode.contextUnknown': 'Context unknown',
+        'opencode.contextTitle': 'Reference context capacity from the OpenCode model catalog (display only; does not affect compaction budgets).',
+        'opencode.contextTitleWithMax': 'Context window {window}, default max output {max} (reference values from the OpenCode model catalog; display only, does not affect compaction budgets).',
+        'opencode.region.direct': 'Direct',
+        'opencode.region.overseas': 'Proxy needed',
+        'opencode.region.restricted': 'Region-limited',
+        'opencode.region.unknown': 'Region unknown',
+        'opencode.region.defaultTitle': 'See OpenCode Console docs (opencode.ai/docs/console/models/, target of /docs/zen) for hosting and regional availability.',
+        'opencode.hosting.usEu': 'Official docs: models are hosted in the US and EU.',
+        'opencode.data.noTrainZdr': 'No train · ZDR',
+        'opencode.data.noTrainRetained': 'No train · Retained',
+        'opencode.data.feedback': 'Feedback collected',
+        'opencode.data.mayTrain': 'May train',
+        'opencode.data.unknown': 'Data policy unknown',
+        'opencode.data.defaultTitle': 'See OpenCode Console docs (opencode.ai/docs/console/models/) for retention and training terms; free models may have exceptions.',
+        'opencode.meta.source': 'Source: {url}',
+        'opencode.meta.checked': 'Checked: {date}',
         'prefs.save': 'Save changes',
         'prefs.saving': 'Saving…',
         'prefs.reset': 'Reset',
@@ -130,9 +177,12 @@ window.__ModuleLoader__.load({
         'prefs.savedCodexBackup': 'Saved (Codex config backed up to {backup})',
         'prefs.saveError': 'Save failed: {message}',
         'prefs.codexReadError': 'Codex global config error: {message}',
+        'prefs.opencodeReadError': 'OpenCode settings error: {message}',
+        'prefs.savedOpencodeDiskOnly': 'Preferences and settings file saved; if not hot-reloaded, restart DSH or save in the OpenCode delegation settings page.',
         'note.agy': 'Injected into system prompt for agy_ask unless overridden.',
         'note.codex': 'Applies globally; auto-backs up ~/.codex/config.toml.',
         'note.wb': 'Injected into system prompt for WorkBuddy subagent calls.',
+        'note.opencode': 'Model is written to ~/.dsh/opencode-acp/settings.json and synced to the running dsh-opencode-acp; system prompt guides subagent_opencode (no model/effort parameters). Effort is managed by the OpenCode ACP session; context, region, and data policy are read-only reference.',
         'quota.title': 'Provider Quotas',
         'agy.asOf': 'Data as of {time}',
         'agy.unknown': 'Sample time unknown',
@@ -170,9 +220,11 @@ window.__ModuleLoader__.load({
         'quota.empty': 'No quota data',
         'quota.creditsUnit': 'credits',
         'quota.unavailable': 'Quota unavailable',
+        'quota.wbAuth401': 'Upstream gateway 401 (session may have expired). Sign in to WorkBuddy desktop and refresh.',
         'quota.summary.loading': 'Loading quotas…',
         'quota.summary.error': 'Quota error',
         'provider.opencode-go': 'OpenCode Go',
+        'provider.opencode': 'OpenCode',
         'provider.agy': 'agy',
         'provider.codex': 'Codex',
         'provider.workbuddy': 'WorkBuddy',
@@ -578,6 +630,19 @@ window.__ModuleLoader__.load({
   border-color: var(--dsw-alias-border-l2);
   color: var(--dsw-alias-label-secondary);
   background: var(--dsw-alias-bg-layer-2);
+}
+
+.sb-context-badge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.sb-meta-badge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sb-msg-ok {
@@ -1081,7 +1146,8 @@ window.__ModuleLoader__.load({
 
     function isConflictError(err) {
       if (!err || typeof err !== 'object') return false;
-      return err.status === 409 || err.code === 'PREFS_CONFLICT' || err.code === 'CODEX_CONFIG_CONFLICT';
+      return err.status === 409 || err.code === 'PREFS_CONFLICT'
+        || err.code === 'CODEX_CONFIG_CONFLICT' || err.code === 'OPENCODE_SETTINGS_CONFLICT';
     }
 
     async function fetchJson(url, options) {
@@ -1139,6 +1205,24 @@ window.__ModuleLoader__.load({
       return json;
     }
 
+    // `dsh-opencode-acp` caches settings.json in memory at activation; the
+    // browser is the only caller that can authenticate to its same-origin
+    // settings route. 404 means the plugin is absent (disk write still succeeded).
+    async function syncOpencodeHotSettings(model, signal) {
+      try {
+        const res = await fetch('/.dsh-opencode-acp/settings', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model }),
+          ...(signal ? { signal } : {}),
+        });
+        return Boolean(res && (res.ok || res.status === 404));
+      } catch {
+        return false;
+      }
+    }
+
     function getProviderKeys(options, prefs) {
       const fromOpts = options && options.providers ? Object.keys(options.providers) : [];
       const fromPrefs = prefs && typeof prefs === 'object' ? Object.keys(prefs) : [];
@@ -1175,6 +1259,120 @@ window.__ModuleLoader__.load({
         return provDef;
       }
       return typeof allowed[0] === 'string' ? allowed[0] : '';
+    }
+
+    function shouldDisableEffortSelect(providerId, efforts) {
+      if (!Array.isArray(efforts) || efforts.length === 0) return true;
+      if (providerId === 'opencode' && efforts.length === 1 && efforts[0] === 'default') return true;
+      return false;
+    }
+
+    function formatTokenCount(tokens) {
+      if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens <= 0) return '';
+      const n = Math.floor(tokens);
+      const formatUnit = (val, unit) => {
+        const rounded = Math.abs(val - Math.round(val)) < 0.05
+          ? String(Math.round(val))
+          : String(Math.round(val * 10) / 10).replace(/\.0$/, '');
+        return rounded + unit;
+      };
+      if (n >= 1048576 && n % 1048576 === 0) return (n / 1048576) + 'M';
+      if (n >= 1000000 && n % 1000000 === 0) return (n / 1000000) + 'M';
+      if (n >= 1000000) return formatUnit(n / 1000000, 'M');
+      if (n >= 1024 && n % 1024 === 0) return (n / 1024) + 'K';
+      if (n >= 1000 && n % 1000 === 0) return (n / 1000) + 'K';
+      if (n >= 1000) return formatUnit(n / 1000, 'K');
+      return String(n);
+    }
+
+    function getOpencodeContextMeta(modelEntry, tr) {
+      const ctxText = formatTokenCount(modelEntry && modelEntry.contextWindow);
+      const maxText = formatTokenCount(modelEntry && modelEntry.defaultMaxTokens);
+      if (!ctxText) {
+        return {
+          text: tr('opencode.contextUnknown'),
+          title: tr('opencode.contextTitle'),
+          known: false,
+        };
+      }
+      return {
+        text: tr('opencode.contextLabel', { size: ctxText }),
+        title: maxText
+          ? tr('opencode.contextTitleWithMax', { window: ctxText, max: maxText })
+          : tr('opencode.contextTitle'),
+        known: true,
+      };
+    }
+
+    function appendMetaTitleParts(lines, modelEntry, tr) {
+      if (modelEntry && typeof modelEntry.metaSource === 'string' && modelEntry.metaSource.trim()) {
+        lines.push(tr('opencode.meta.source', { url: modelEntry.metaSource.trim() }));
+      }
+      if (modelEntry && typeof modelEntry.metaUpdatedAt === 'string' && modelEntry.metaUpdatedAt.trim()) {
+        lines.push(tr('opencode.meta.checked', { date: modelEntry.metaUpdatedAt.trim() }));
+      }
+      return lines.join('\n');
+    }
+
+    function getOpencodeRegionMeta(modelEntry, tr) {
+      const region = modelEntry && typeof modelEntry.region === 'string' ? modelEntry.region : 'unknown';
+      const hosting = modelEntry && typeof modelEntry.hosting === 'string' ? modelEntry.hosting : '';
+      const note = modelEntry && typeof modelEntry.regionNote === 'string' ? modelEntry.regionNote.trim() : '';
+      let text;
+      let tone;
+      if (region === 'direct') {
+        text = tr('opencode.region.direct');
+        tone = 'ok';
+      } else if (region === 'overseas') {
+        text = tr('opencode.region.overseas');
+        tone = 'warn';
+      } else if (region === 'restricted') {
+        text = tr('opencode.region.restricted');
+        tone = 'err';
+      } else {
+        text = tr('opencode.region.unknown');
+        tone = 'idle';
+      }
+      const lines = [];
+      if (note) lines.push(note);
+      if (hosting === 'us-eu' && !/hosted in us\/eu/i.test(note)) lines.push(tr('opencode.hosting.usEu'));
+      if (lines.length === 0) lines.push(tr('opencode.region.defaultTitle'));
+      return {
+        region,
+        text,
+        tone,
+        title: appendMetaTitleParts(lines, modelEntry, tr),
+      };
+    }
+
+    function getOpencodeDataPolicyMeta(modelEntry, tr) {
+      const policy = modelEntry && typeof modelEntry.dataPolicy === 'string' ? modelEntry.dataPolicy : 'unknown';
+      const note = modelEntry && typeof modelEntry.dataNote === 'string' ? modelEntry.dataNote.trim() : '';
+      let text;
+      let tone;
+      if (policy === 'no-train-zdr') {
+        text = tr('opencode.data.noTrainZdr');
+        tone = 'ok';
+      } else if (policy === 'no-train-retained') {
+        text = tr('opencode.data.noTrainRetained');
+        tone = 'idle';
+      } else if (policy === 'feedback') {
+        text = tr('opencode.data.feedback');
+        tone = 'warn';
+      } else if (policy === 'may-train') {
+        text = tr('opencode.data.mayTrain');
+        tone = 'warn';
+      } else {
+        text = tr('opencode.data.unknown');
+        tone = 'idle';
+      }
+      const lines = note ? [note] : [tr('opencode.data.defaultTitle')];
+      return {
+        policy,
+        text,
+        tone,
+        title: appendMetaTitleParts(lines, modelEntry, tr),
+      };
     }
 
     function normalizeDraftPrefs(prefs, options) {
@@ -1290,12 +1488,34 @@ window.__ModuleLoader__.load({
       return models.some((m) => m && m.id === codexInfo.model) && efforts.includes(codexInfo.effort);
     }
 
-    function resolveEffectiveServerSaved(rawPrefs, codexInfo, options) {
+    function isValidOpencodeDiskValue(opencodeInfo, options) {
+      if (!opencodeInfo || typeof opencodeInfo !== 'object' || opencodeInfo.error) return false;
+      if (!opencodeInfo.exists || typeof opencodeInfo.model !== 'string' || !opencodeInfo.model) return false;
+      const ocOpts = options && options.providers && options.providers.opencode;
+      if (!ocOpts || !Array.isArray(ocOpts.models)) return false;
+      return ocOpts.models.some((m) => m && m.id === opencodeInfo.model);
+    }
+
+    function resolveEffectiveServerSaved(rawPrefs, codexInfo, options, opencodeInfo) {
       const serverSaved = normalizeDraftPrefs(rawPrefs, options);
       if (isValidCodexDiskValue(codexInfo, options)) {
         serverSaved.codex = {
           model: codexInfo.model,
           effort: codexInfo.effort,
+        };
+      }
+      if (isValidOpencodeDiskValue(opencodeInfo, options)) {
+        const allowed = getEffortsForModel(options, 'opencode', opencodeInfo.model);
+        const currentEffort = serverSaved.opencode && typeof serverSaved.opencode.effort === 'string'
+          ? serverSaved.opencode.effort
+          : '';
+        const effort = (allowed.length === 0 && (currentEffort === '' || currentEffort === 'default'))
+          || allowed.includes(currentEffort)
+          ? currentEffort
+          : (getDefaultEffortForModel(options, 'opencode', opencodeInfo.model) || 'default');
+        serverSaved.opencode = {
+          model: opencodeInfo.model,
+          effort: effort || 'default',
         };
       }
       return serverSaved;
@@ -1310,8 +1530,8 @@ window.__ModuleLoader__.load({
       };
     }
 
-    function reconcilePrefsOnServerState(prevState, rawPrefs, codexInfo, options) {
-      const serverSaved = resolveEffectiveServerSaved(rawPrefs, codexInfo, options);
+    function reconcilePrefsOnServerState(prevState, rawPrefs, codexInfo, options, opencodeInfo) {
+      const serverSaved = resolveEffectiveServerSaved(rawPrefs, codexInfo, options, opencodeInfo);
       const prev = prevState || createEmptyPrefsState();
       const keys = getProviderKeys(options, serverSaved);
       const wasDirty = Boolean(
@@ -1430,8 +1650,8 @@ window.__ModuleLoader__.load({
       };
     }
 
-    function applySaveSuccess(rawPrefs, codexInfo, options) {
-      const nextSaved = resolveEffectiveServerSaved(rawPrefs, codexInfo, options);
+    function applySaveSuccess(rawPrefs, codexInfo, options, opencodeInfo) {
+      const nextSaved = resolveEffectiveServerSaved(rawPrefs, codexInfo, options, opencodeInfo);
       return {
         savedPrefs: clonePrefs(nextSaved),
         draft: clonePrefs(nextSaved),
@@ -1887,15 +2107,18 @@ window.__ModuleLoader__.load({
             if (!isValidQuotaSnapshot(nextQuota)) {
               throw createHttpError('Invalid quota snapshot from server', 200, 'INVALID_QUOTA');
             }
-            const effectiveSaved = resolveEffectiveServerSaved(payload.prefs, payload.codex, options);
+            const effectiveSaved = resolveEffectiveServerSaved(payload.prefs, payload.codex, options, payload.opencode);
             setStateData((prev) => ({
               prefs: effectiveSaved,
               options,
               quota: keepQuota && prev ? prev.quota : nextQuota,
               codex: payload.codex || null,
+              opencode: payload.opencode || null,
             }));
             if (!keepQuota) setAgySync(null);
-            setPrefsState((prev) => reconcilePrefsOnServerState(prev, payload.prefs, payload.codex, options));
+            setPrefsState((prev) =>
+              reconcilePrefsOnServerState(prev, payload.prefs, payload.codex, options, payload.opencode)
+            );
             setLoadError(null);
             setLastFetchedAt(Date.now());
           } catch (err) {
@@ -2032,6 +2255,7 @@ window.__ModuleLoader__.load({
               options: (prev && prev.options) || null,
               quota: nextQuota,
               codex: (prev && prev.codex) || null,
+              opencode: (prev && prev.opencode) || null,
             }));
             setLoadError(null);
             setLastFetchedAt(Date.now());
@@ -2085,7 +2309,7 @@ window.__ModuleLoader__.load({
             if (!payload || payload.ok !== true || !isValidPrefsPayload(payload.prefs, providerKeys, nextOptions)) {
               throw createHttpError('Invalid preferences response from server', 200, 'INVALID_PREFS_RESPONSE');
             }
-            const nextPrefsState = applySaveSuccess(payload.prefs, payload.codex, nextOptions);
+            const nextPrefsState = applySaveSuccess(payload.prefs, payload.codex, nextOptions, payload.opencode);
             const nextQuota = extractQuotaSnapshot(payload);
             setPrefsState(nextPrefsState);
             setStateData((prev) =>
@@ -2096,10 +2320,32 @@ window.__ModuleLoader__.load({
                     options: nextOptions || prev.options,
                     quota: isValidQuotaSnapshot(nextQuota) ? nextQuota : prev.quota,
                     codex: payload.codex !== undefined ? payload.codex : prev.codex,
+                    opencode: payload.opencode !== undefined ? payload.opencode : prev.opencode,
                   }
                 : prev
             );
-            if (payload.codex && payload.codex.error) {
+            const prevOcModel = curPrefsState.savedPrefs && curPrefsState.savedPrefs.opencode
+              ? curPrefsState.savedPrefs.opencode.model
+              : null;
+            const nextOcModel = nextPrefsState.savedPrefs.opencode
+              ? nextPrefsState.savedPrefs.opencode.model
+              : null;
+            let opencodeDiskOnly = false;
+            if (nextOcModel && (nextOcModel !== prevOcModel || (payload.opencode && payload.opencode.changed))) {
+              opencodeDiskOnly = !(await syncOpencodeHotSettings(nextOcModel, controller ? controller.signal : undefined));
+            }
+            if (!mountedRef.current) return;
+            if (payload.opencode && payload.opencode.error) {
+              setSaveFeedback({
+                kind: 'err',
+                text: t('prefs.saveError', { message: String(payload.opencode.error) }),
+              });
+            } else if (opencodeDiskOnly) {
+              setSaveFeedback({
+                kind: 'err',
+                text: t('prefs.savedOpencodeDiskOnly'),
+              });
+            } else if (payload.codex && payload.codex.error) {
               setSaveFeedback({
                 kind: 'err',
                 text: t('prefs.saveError', { message: String(payload.codex.error) }),
@@ -2158,6 +2404,10 @@ window.__ModuleLoader__.load({
             stateData && stateData.codex && typeof stateData.codex.error === 'string' && stateData.codex.error
               ? stateData.codex.error
               : null;
+          const opencodeError =
+            stateData && stateData.opencode && typeof stateData.opencode.error === 'string' && stateData.opencode.error
+              ? stateData.opencode.error
+              : null;
 
           return h(
             'div',
@@ -2179,6 +2429,11 @@ window.__ModuleLoader__.load({
                 const noteKey = prov.noteKey || 'note.' + id;
                 const noteText = t(noteKey);
                 const showNote = noteText && noteText !== noteKey;
+                const isOpencodeManaged = id === 'opencode' && shouldDisableEffortSelect(id, efforts);
+                const selectedModelEntry = id === 'opencode' ? getModelEntry(options, id, cur.model) : null;
+                const opencodeContextMeta = id === 'opencode' ? getOpencodeContextMeta(selectedModelEntry, t) : null;
+                const opencodeRegionMeta = id === 'opencode' ? getOpencodeRegionMeta(selectedModelEntry, t) : null;
+                const opencodeDataMeta = id === 'opencode' ? getOpencodeDataPolicyMeta(selectedModelEntry, t) : null;
 
                 return h(
                   'div',
@@ -2214,19 +2469,66 @@ window.__ModuleLoader__.load({
                           h('option', { key: m.id, value: m.id }, m.label || m.id)
                         )
                       ),
+                      opencodeContextMeta
+                        ? h(
+                            'span',
+                            {
+                              className: 'sb-badge sb-badge-idle sb-context-badge',
+                              title: opencodeContextMeta.title,
+                            },
+                            opencodeContextMeta.text
+                          )
+                        : null,
+                      opencodeRegionMeta
+                        ? h(
+                            'span',
+                            {
+                              className: 'sb-badge sb-badge-' + opencodeRegionMeta.tone + ' sb-meta-badge sb-region-badge',
+                              title: opencodeRegionMeta.title,
+                            },
+                            opencodeRegionMeta.text
+                          )
+                        : null,
+                      opencodeDataMeta
+                        ? h(
+                            'span',
+                            {
+                              className: 'sb-badge sb-badge-' + opencodeDataMeta.tone + ' sb-meta-badge sb-data-badge',
+                              title: opencodeDataMeta.title,
+                            },
+                            opencodeDataMeta.text
+                          )
+                        : null,
                       h(
                         'select',
                         {
                           className: 'sb-select sb-select-effort',
                           'aria-label': t('prefs.effortLabel', { provider: prov.label || id }),
-                          value: cur.effort,
-                          disabled: saving || efforts.length === 0,
+                          title: isOpencodeManaged ? t('prefs.effortAcpManagedTitle') : undefined,
+                          value: efforts.length === 0 ? (cur.effort || 'default') : cur.effort,
+                          disabled: saving || shouldDisableEffortSelect(id, efforts),
                           onChange: (e) => handleFieldChange(id, 'effort', e.target.value),
                         },
-                        !hasCurrentEffort
-                          ? h('option', { key: '__cur_' + cur.effort, value: cur.effort }, cur.effort)
-                          : null,
-                        efforts.map((eff) => h('option', { key: eff, value: eff }, eff))
+                        efforts.length === 0
+                          ? h(
+                              'option',
+                              { key: '__default', value: cur.effort || 'default' },
+                              isOpencodeManaged ? t('prefs.effortAcpManaged') : t('prefs.effortDefault')
+                            )
+                          : [
+                              !hasCurrentEffort
+                                ? h('option', { key: '__cur_' + cur.effort, value: cur.effort }, cur.effort)
+                                : null,
+                              ...efforts.map((eff) =>
+                                h(
+                                  'option',
+                                  { key: eff, value: eff },
+                                  isOpencodeManaged && eff === 'default'
+                                    ? t('prefs.effortAcpManaged')
+                                    : (id === 'opencode' && eff === 'default' ? t('prefs.effortDefault') : eff)
+                                )
+                              ),
+                            ]
                       )
                     )
                   ),
@@ -2244,6 +2546,13 @@ window.__ModuleLoader__.load({
                         'p',
                         { className: 'sb-pref-note sb-msg-err', role: 'alert' },
                         t('prefs.codexReadError', { message: codexError })
+                      )
+                    : null,
+                  id === 'opencode' && opencodeError
+                    ? h(
+                        'p',
+                        { className: 'sb-pref-note sb-msg-err', role: 'alert' },
+                        t('prefs.opencodeReadError', { message: opencodeError })
                       )
                     : null
                 );
@@ -2378,7 +2687,9 @@ window.__ModuleLoader__.load({
               ? h(
                   'div',
                   { className: 'sb-qcard-error' },
-                  item.error || t('quota.unavailable'),
+                  item.id === 'workbuddy' && item.errorCode === 'WB_AUTH_401'
+                    ? t('quota.wbAuth401')
+                    : item.error || t('quota.unavailable'),
                   lastOk
                     ? h('div', { className: 'sb-qcard-meta' }, t('quota.lastSuccess', { time: lastOk }))
                     : null
@@ -2539,20 +2850,29 @@ window.__ModuleLoader__.load({
       enumerable: false,
       value: {
         DICTS,
+        PROVIDER_ORDER,
         createTranslator,
         fetchJson,
         agySourceText,
         codexSourceText,
         syncAgyQuota,
         isConflictError,
+        getProviderKeys,
         getModelEntry,
         getEffortsForModel,
         getDefaultEffortForModel,
+        shouldDisableEffortSelect,
+        formatTokenCount,
+        getOpencodeContextMeta,
+        getOpencodeRegionMeta,
+        getOpencodeDataPolicyMeta,
         normalizeDraftPrefs,
         isValidPrefsPayload,
         isValidQuotaSnapshot,
         hasCompleteCatalogState,
         isValidCodexDiskValue,
+        isValidOpencodeDiskValue,
+        syncOpencodeHotSettings,
         resolveEffectiveServerSaved,
         createEmptyPrefsState,
         reconcilePrefsOnServerState,

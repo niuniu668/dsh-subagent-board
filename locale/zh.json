@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "子代理面板",
-    "description": "在对话页的「对话 / 轨迹 / 记忆」旁增加「子代理」页面：一屏查看 OpenCode Go、agy、Codex 与 WorkBuddy 的额度，并切换 agy、Codex、WorkBuddy 子代理的模型与推理档位。偏好保存在本机；修改 Codex 选项会在备份后更新全局 ~/.codex/config.toml。"
+    "description": "在对话页的「对话 / 轨迹 / 记忆」旁增加「子代理」页面：一屏查看 OpenCode Go、agy、Codex 与 WorkBuddy 的额度，并切换 agy、Codex、WorkBuddy 与 OpenCode 子代理的模型（OpenCode 档位只读）。偏好保存在本机；修改 Codex 会在备份后更新 ~/.codex/config.toml，修改 OpenCode 会原子更新 ~/.dsh/opencode-acp/settings.json。"
   },
   "title": "子代理面板",
   "subtitle": "子代理模型与额度",

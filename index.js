@@ -4,20 +4,37 @@
  * Owns the preference store, the four quota adapters' HTTP surface, and the
  * dynamic system-prompt section that tells the model which model/effort to use
  * when delegating to agy or WorkBuddy. Codex preferences are written to the
- * top-level model / model_reasoning_effort keys of ~/.codex/config.toml.
+ * top-level model / model_reasoning_effort keys of ~/.codex/config.toml;
+ * OpenCode preferences are written to ~/.dsh/opencode-acp/settings.json.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
-import { CATALOG, PROVIDER_IDS, defaultEffortForModel, defaultPrefs, effortsForModel, publicCatalog } from './lib/catalog.js';
+import {
+  CATALOG,
+  PROVIDER_IDS,
+  OPENCODE_REGION_VALUES,
+  OPENCODE_DATA_POLICY_VALUES,
+  defaultEffortForModel,
+  defaultPrefs,
+  effortsForModel,
+  opencodeModelMeta,
+  publicCatalog,
+} from './lib/catalog.js';
 import { createPrefsStore, normalizePrefs, PrefsValidationError } from './lib/prefs.js';
 import { readCodexConfig, updateCodexConfig } from './lib/codex-config.js';
+import {
+  readOpencodeSettings,
+  updateOpencodeSettings,
+  OpencodeSettingsConflictError,
+} from './lib/opencode-settings.js';
 import { createQuotaService, QUOTA_PROVIDER_IDS } from './lib/quotas.js';
+import { createOpencodeCatalog, mergeEnvCaseInsensitive, parseOpencodeModelsOutput, OPENCODE_PROVIDER_ID } from './lib/opencode.js';
 
 export const PACKAGE_NAME = '@local/dsh-subagent-board';
-export const PACKAGE_VERSION = '0.2.0';
+export const PACKAGE_VERSION = '0.3.0';
 export const BOARD_ROUTE_PREFIX = '/plugins/subagent-board';
 
 class BoardHttpError extends Error {
@@ -43,6 +60,31 @@ function modelInCatalog(providerId, model, catalog = CATALOG) {
   return Boolean(provider && typeof model === 'string' && Array.isArray(provider.models) && provider.models.some((item) => item && item.id === model));
 }
 
+/**
+ * Adopt an OpenCode model found in dsh-opencode-acp's settings file without
+ * leaving a now-invalid effort behind. A model may narrow or drop the effort
+ * choices its predecessor accepted (e.g. an effort-capable model replaced by a
+ * plain one), so normalize the pair before handing it to normalizePrefs().
+ */
+function withAdoptedOpencodeModel(entry, model, catalog) {
+  const provider = catalog.providers[OPENCODE_PROVIDER_ID];
+  const allowed = effortsForModel(OPENCODE_PROVIDER_ID, model, catalog);
+  let effort = entry && entry.effort;
+  if (allowed.length === 0) {
+    const modelEntry = (provider.models || []).find((item) => item && item.id === model);
+    const fallbackEffort = (modelEntry && typeof modelEntry.defaultEffort === 'string' && modelEntry.defaultEffort)
+      || (provider.defaultPrefs && typeof provider.defaultPrefs.effort === 'string' && provider.defaultPrefs.effort)
+      || 'default';
+    if (typeof effort !== 'string' || (effort !== '' && effort !== 'default' && effort !== fallbackEffort)) {
+      effort = fallbackEffort;
+    }
+  } else if (!allowed.includes(effort)) {
+    const fallbackEffort = defaultEffortForModel(OPENCODE_PROVIDER_ID, model, catalog);
+    effort = typeof fallbackEffort === 'string' && allowed.includes(fallbackEffort) ? fallbackEffort : allowed[0];
+  }
+  return { ...entry, model, effort };
+}
+
 function effortInCatalog(providerId, effort, model, catalog = CATALOG) {
   if (typeof effort !== 'string') return false;
   if (typeof model === 'string') {
@@ -56,15 +98,22 @@ function effortInCatalog(providerId, effort, model, catalog = CATALOG) {
  * Prompt text injected on every model step. Preferences are re-read from the
  * store each time so a save takes effect without a restart.
  */
-export function buildPreferencePrompt(prefs, codexActual = prefs.codex) {
+export function buildPreferencePrompt(prefs, codexActual = prefs.codex, opencodeActual = prefs.opencode) {
   const codexLine = codexActual && typeof codexActual.model === 'string' && typeof codexActual.effort === 'string'
     ? `- Codex: model=${JSON.stringify(codexActual.model)} and reasoning_effort=${JSON.stringify(codexActual.effort)} are written to the top-level keys of ~/.codex/config.toml; the next Codex subagent launch reads those values.`
     : '- Codex: settings live in the top-level model and model_reasoning_effort keys of ~/.codex/config.toml, but the current values could not be read.';
+  const ocModel = opencodeActual && typeof opencodeActual.model === 'string' && opencodeActual.model.trim()
+    ? opencodeActual.model.trim()
+    : null;
+  const opencodeLine = ocModel
+    ? `- OpenCode (opencode): model=${JSON.stringify(ocModel)} is configured in ~/.dsh/opencode-acp/settings.json; when calling the subagent_opencode tool, pass only description, prompt (and optional name) — do not pass model or effort parameters (not supported by its schema).`
+    : '- OpenCode (opencode): settings live in ~/.dsh/opencode-acp/settings.json, but the current model could not be read; when calling the subagent_opencode tool, pass only description, prompt (and optional name) — do not pass model or effort parameters.';
   return [
     'Subagent Board preferences (persisted by the user; use these when delegating unless the current user request explicitly overrides them):',
     `- Antigravity (agy): when calling the agy_ask tool, pass model=${JSON.stringify(prefs.agy.model)} and effort=${JSON.stringify(prefs.agy.effort)}.`,
     `- WorkBuddy (wb): when calling the subagent tool with provider "workbuddy", pass model=${JSON.stringify(prefs.wb.model)} and reasoning_effort=${JSON.stringify(prefs.wb.effort)}. Do not prepend "workbuddy/" to the model id.`,
     codexLine,
+    opencodeLine,
     'If a delegation tool rejects the preferred value, report that limitation instead of silently using a different model.',
   ].join('\n');
 }
@@ -75,10 +124,16 @@ function initialPrefs(store, homeDir) {
   try {
     if (existsSync(store.filePath)) return;
     const current = store.get();
+    let next = current;
     const config = readCodexConfig({ homeDir });
     if (modelInCatalog('codex', config.model) && effortInCatalog('codex', config.effort)) {
-      store.save({ ...current, codex: { model: config.model, effort: config.effort } });
+      next = { ...next, codex: { model: config.model, effort: config.effort } };
     }
+    const ocSettings = readOpencodeSettings({ homeDir });
+    if (!ocSettings.error && modelInCatalog(OPENCODE_PROVIDER_ID, ocSettings.model)) {
+      next = { ...next, [OPENCODE_PROVIDER_ID]: { ...next[OPENCODE_PROVIDER_ID], model: ocSettings.model } };
+    }
+    if (next !== current) store.save(next);
   } catch {
     // Seeding is best effort; the store already holds valid defaults.
   }
@@ -151,6 +206,25 @@ function withTimeout(promise, timeoutMs, signal) {
       (error) => finish(reject, error),
     );
   });
+}
+
+const OPENCODE_LLM_PROVIDER_ID = 'opencode';
+const OPENCODE_MODEL_INFO_CONCURRENCY = 4;
+
+function extractContextInfo(info) {
+  if (!isObject(info)) return {};
+  if (typeof info.provider === 'string' && info.provider.trim() && info.provider.trim() !== OPENCODE_LLM_PROVIDER_ID) {
+    return {};
+  }
+  const out = {};
+  const rawCtx = isObject(info.context) ? info.context.contextWindow : undefined;
+  if (typeof rawCtx === 'number' && Number.isFinite(rawCtx) && rawCtx > 0) {
+    out.contextWindow = Math.floor(rawCtx);
+  }
+  if (typeof info.defaultMaxTokens === 'number' && Number.isFinite(info.defaultMaxTokens) && info.defaultMaxTokens > 0) {
+    out.defaultMaxTokens = Math.floor(info.defaultMaxTokens);
+  }
+  return out;
 }
 
 function extractReasoningInfo(info) {
@@ -321,6 +395,53 @@ function resolveFallbackCatalog(lastGoodCatalog, allowedWbIds) {
   return filterCatalogWorkbuddy(base, allowedWbIds) || base;
 }
 
+const OPENCODE_REGION_SET = new Set(OPENCODE_REGION_VALUES);
+const OPENCODE_DATA_POLICY_SET = new Set(OPENCODE_DATA_POLICY_VALUES);
+
+function mergeOpencodeMeta(entry, rawModel) {
+  const base = opencodeModelMeta(entry.id);
+  const merged = { ...base };
+  // Live `--verbose` / resolveModelInfo context wins over static fallback.
+  if (typeof entry.contextWindow === 'number' && Number.isFinite(entry.contextWindow) && entry.contextWindow > 0) {
+    delete merged.contextWindow;
+  } else if (typeof merged.contextWindow !== 'number' && isObject(rawModel)
+      && typeof rawModel.contextWindow === 'number' && Number.isFinite(rawModel.contextWindow)
+      && rawModel.contextWindow > 0) {
+    merged.contextWindow = Math.floor(rawModel.contextWindow);
+  }
+  if (typeof entry.defaultMaxTokens === 'number' && Number.isFinite(entry.defaultMaxTokens) && entry.defaultMaxTokens > 0) {
+    delete merged.defaultMaxTokens;
+  } else if (typeof merged.defaultMaxTokens !== 'number' && isObject(rawModel)
+      && typeof rawModel.defaultMaxTokens === 'number' && Number.isFinite(rawModel.defaultMaxTokens)
+      && rawModel.defaultMaxTokens > 0) {
+    merged.defaultMaxTokens = Math.floor(rawModel.defaultMaxTokens);
+  }
+  if (isObject(rawModel)) {
+    if (typeof rawModel.region === 'string' && OPENCODE_REGION_SET.has(rawModel.region)) {
+      merged.region = rawModel.region;
+    }
+    if (typeof rawModel.hosting === 'string' && rawModel.hosting.trim()) {
+      merged.hosting = rawModel.hosting.trim();
+    }
+    if (typeof rawModel.regionNote === 'string' && rawModel.regionNote.trim()) {
+      merged.regionNote = rawModel.regionNote.trim();
+    }
+    if (typeof rawModel.dataPolicy === 'string' && OPENCODE_DATA_POLICY_SET.has(rawModel.dataPolicy)) {
+      merged.dataPolicy = rawModel.dataPolicy;
+    }
+    if (typeof rawModel.dataNote === 'string' && rawModel.dataNote.trim()) {
+      merged.dataNote = rawModel.dataNote.trim();
+    }
+    if (typeof rawModel.metaSource === 'string' && rawModel.metaSource.trim()) {
+      merged.metaSource = rawModel.metaSource.trim();
+    }
+    if (typeof rawModel.metaUpdatedAt === 'string' && rawModel.metaUpdatedAt.trim()) {
+      merged.metaUpdatedAt = rawModel.metaUpdatedAt.trim();
+    }
+  }
+  Object.assign(entry, merged);
+}
+
 function buildProviderFromDiscovered(providerId, rawProvider, baseProvider, { replaceModels = true, allowedModelIds = null } = {}) {
   if (!isObject(rawProvider) || !Array.isArray(rawProvider.models)) return null;
   const staticModels = Array.isArray(baseProvider.models) ? baseProvider.models : [];
@@ -343,6 +464,15 @@ function buildProviderFromDiscovered(providerId, rawProvider, baseProvider, { re
       entry.efforts = efforts;
       if (defaultEffort) entry.defaultEffort = defaultEffort;
     }
+    if (typeof rawModel.contextWindow === 'number' && Number.isFinite(rawModel.contextWindow) && rawModel.contextWindow > 0) {
+      entry.contextWindow = Math.floor(rawModel.contextWindow);
+    }
+    if (typeof rawModel.defaultMaxTokens === 'number' && Number.isFinite(rawModel.defaultMaxTokens) && rawModel.defaultMaxTokens > 0) {
+      entry.defaultMaxTokens = Math.floor(rawModel.defaultMaxTokens);
+    }
+    if (providerId === OPENCODE_PROVIDER_ID) {
+      mergeOpencodeMeta(entry, rawModel);
+    }
     discoveredEntries.push(entry);
   }
 
@@ -364,6 +494,8 @@ function buildProviderFromDiscovered(providerId, rawProvider, baseProvider, { re
       };
       if (live.efforts) merged.efforts = live.efforts;
       if (live.defaultEffort) merged.defaultEffort = live.defaultEffort;
+      if (typeof live.contextWindow === 'number') merged.contextWindow = live.contextWindow;
+      if (typeof live.defaultMaxTokens === 'number') merged.defaultMaxTokens = live.defaultMaxTokens;
       return merged;
     });
     if (appendExtra) {
@@ -735,6 +867,88 @@ export function foldAgyDiscoveredModels(rawModels) {
       },
     };
   });
+}
+
+async function resolveOpencodeModelContext(models, { llm, resolveModelInfo, timeoutMs = DEFAULT_DISCOVERY_TIMEOUT_MS } = {}) {
+  if (!Array.isArray(models) || models.length === 0) return models;
+  const budgetMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_DISCOVERY_TIMEOUT_MS;
+  let resolveFn = null;
+  if (typeof resolveModelInfo === 'function') {
+    resolveFn = (providerId, modelId, signal) => resolveModelInfo(providerId, modelId, signal);
+  } else {
+    const llmClient = typeof llm === 'function' ? llm() : llm;
+    if (!llmClient || typeof llmClient.resolveModelInfo !== 'function') {
+      return models;
+    }
+    // The legacy context bridge belongs to @malipetek/dsh-external-agents'
+    // `acp-opencode` route. Once that plugin is gone, keep resolving nothing
+    // through the LLM; the provider-free path is `opencode models --verbose`
+    // plus the static metadata from lib/catalog.js.
+    if (typeof llmClient.listProviders === 'function') {
+      try {
+        const providers = await withTimeout(
+          Promise.resolve().then(() => llmClient.listProviders()),
+          budgetMs,
+        );
+        const hasAcpOpencode = Array.isArray(providers) && providers.some(
+          (p) => isObject(p) && typeof p.id === 'string'
+            && (p.id.trim() === 'acp-opencode' || p.id.trim() === OPENCODE_LLM_PROVIDER_ID),
+        );
+        if (!hasAcpOpencode) return models;
+      } catch {
+        return models;
+      }
+    }
+    resolveFn = (providerId, modelId, signal) => llmClient.resolveModelInfo(providerId, modelId, signal);
+  }
+
+  const deadline = Date.now() + budgetMs;
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    try { controller.abort(); } catch { /* ignore */ }
+  }, budgetMs);
+  timer.unref?.();
+
+  try {
+    const enriched = models.map((m) => (isObject(m) ? { ...m } : m));
+    let nextIndex = 0;
+    const workerCount = Math.min(OPENCODE_MODEL_INFO_CONCURRENCY, enriched.length);
+
+    const runWorker = async () => {
+      while (nextIndex < enriched.length) {
+        const idx = nextIndex++;
+        const item = enriched[idx];
+        if (!isObject(item) || typeof item.id !== 'string' || !item.id.trim()) continue;
+        // Verbose CLI output already supplies authoritative context limits.
+        if (typeof item.contextWindow === 'number' && Number.isFinite(item.contextWindow) && item.contextWindow > 0) continue;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0 || controller.signal.aborted) return;
+        try {
+          const info = await withTimeout(
+            Promise.resolve().then(() => resolveFn(OPENCODE_LLM_PROVIDER_ID, item.id, controller.signal)),
+            remaining,
+            controller.signal,
+          );
+          const ctxInfo = extractContextInfo(info);
+          if (typeof ctxInfo.contextWindow === 'number') {
+            item.contextWindow = ctxInfo.contextWindow;
+          }
+          if (typeof ctxInfo.defaultMaxTokens === 'number') {
+            item.defaultMaxTokens = ctxInfo.defaultMaxTokens;
+          }
+        } catch {
+          // Best-effort enrichment: omit context fields on per-model failure/timeout.
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    return enriched;
+  } catch {
+    return models;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function discoverFromLlm(resolveLlm, { signal, timeoutMs, allowedWorkbuddyIds } = {}) {
@@ -1123,6 +1337,17 @@ export function createBoard(boardOptions = {}) {
     agyModelsRetryCooldownMs,
     agyModelsTimeoutMs = DEFAULT_AGY_MODELS_TIMEOUT_MS,
     agyModelsWaitMs = DEFAULT_AGY_MODELS_WAIT_MS,
+    opencodeCatalog,
+    opencodeCliEnabled,
+    runOpencode,
+    opencodeCommand,
+    opencodeEnv,
+    opencodeCacheTtlMs,
+    opencodeTimeoutMs,
+    opencodePlatform,
+    opencodeSpawnImpl,
+    resolveModelInfo,
+    opencodeModelInfoTimeoutMs = DEFAULT_DISCOVERY_TIMEOUT_MS,
     now = Date.now,
   } = boardOptions;
 
@@ -1145,6 +1370,9 @@ export function createBoard(boardOptions = {}) {
   const agyWaitMs = Number.isFinite(agyModelsWaitMs) && agyModelsWaitMs >= 0
     ? Math.min(agyModelsWaitMs, 1500)
     : DEFAULT_AGY_MODELS_WAIT_MS;
+  const opencodeInfoTimeoutMs = Number.isFinite(opencodeModelInfoTimeoutMs) && opencodeModelInfoTimeoutMs > 0
+    ? opencodeModelInfoTimeoutMs
+    : DEFAULT_DISCOVERY_TIMEOUT_MS;
   const nowMs = typeof now === 'function' ? now : Date.now;
 
   const hasIsolationOverrides = Object.hasOwn(boardOptions, 'homeDir')
@@ -1156,6 +1384,56 @@ export function createBoard(boardOptions = {}) {
     : (runAgyModels !== undefined || agySpawnImpl !== undefined
         ? runAgyModels !== null
         : !hasIsolationOverrides);
+
+  const useOpencodeCli = opencodeCatalog !== undefined
+    ? Boolean(opencodeCatalog)
+    : (opencodeCliEnabled !== undefined
+        ? Boolean(opencodeCliEnabled)
+        : (runOpencode !== undefined ? runOpencode !== null : !hasIsolationOverrides));
+
+  const opencodeCatalogService = !useOpencodeCli
+    ? null
+    : (opencodeCatalog && typeof opencodeCatalog.getCatalog === 'function'
+        ? opencodeCatalog
+        : createOpencodeCatalog({
+          homeDir,
+          ...(typeof runOpencode === 'function' ? { runOpencode } : {}),
+          // Resolved per probe: changing the command in dsh-opencode-acp's
+          // settings page (for example switching to a side-installed CLI)
+          // must not require reloading this plugin.
+          ...(opencodeCommand !== undefined ? { command: opencodeCommand } : {
+            command: () => {
+              try {
+                return readOpencodeSettings({ homeDir }).command ?? undefined;
+              } catch {
+                return undefined;
+              }
+            },
+          }),
+          ...(opencodeEnv !== undefined
+            ? { env: opencodeEnv }
+            : {
+              // Mirror dsh-opencode-acp: extra settings.env entries overlay the
+              // Host environment; they do not replace it. Windows names are
+              // case-insensitive, so a colliding spelling is dropped instead of
+              // silently shadowing the user's proxy setting.
+              env: () => {
+                try {
+                  const settings = readOpencodeSettings({ homeDir });
+                  return mergeEnvCaseInsensitive(process.env, settings.env, opencodePlatform ?? process.platform);
+                } catch {
+                  return process.env;
+                }
+              },
+            }),
+          ...(Number.isFinite(opencodeCacheTtlMs) && opencodeCacheTtlMs >= 0 ? { cacheTtlMs: opencodeCacheTtlMs } : {}),
+          ...(Number.isFinite(opencodeTimeoutMs) && opencodeTimeoutMs > 0 ? { timeoutMs: opencodeTimeoutMs } : {}),
+          ...(opencodePlatform !== undefined ? { platform: opencodePlatform } : {}),
+          ...(opencodeSpawnImpl !== undefined ? { spawnImpl: opencodeSpawnImpl } : {}),
+          now: nowMs,
+        }));
+
+  let lastGoodOpencodeProvider = null;
 
   const resolveEnvAndBin = typeof agyEnvResolver === 'function'
     ? agyEnvResolver
@@ -1300,10 +1578,89 @@ export function createBoard(boardOptions = {}) {
     return store.reconcile(catalog).prefs;
   }
 
+  async function resolveOpencodeProvider({ force = false } = {}) {
+    const staticOpencode = publicCatalog(CATALOG).providers[OPENCODE_PROVIDER_ID];
+    if (disposed || !opencodeCatalogService) {
+      return staticOpencode;
+    }
+    const opencodeBudgetMs = Number.isFinite(opencodeTimeoutMs) && opencodeTimeoutMs > 0
+      ? opencodeTimeoutMs
+      : DEFAULT_AGY_MODELS_TIMEOUT_MS;
+    try {
+      const raw = await withTimeout(
+        Promise.resolve().then(() => opencodeCatalogService.getCatalog({ force })),
+        opencodeBudgetMs,
+      );
+      if (disposed) {
+        return lastGoodOpencodeProvider ? structuredClone(lastGoodOpencodeProvider) : staticOpencode;
+      }
+      if (isObject(raw) && Array.isArray(raw.models) && raw.models.length > 0) {
+        const enrichedModels = await resolveOpencodeModelContext(raw.models, {
+          llm,
+          resolveModelInfo,
+          timeoutMs: opencodeInfoTimeoutMs,
+        });
+        if (disposed) {
+          return lastGoodOpencodeProvider ? structuredClone(lastGoodOpencodeProvider) : staticOpencode;
+        }
+        const hasAnyEfforts = enrichedModels.some(
+          (m) => isObject(m) && Array.isArray(m.efforts) && m.efforts.some((e) => typeof e === 'string' && e.trim()),
+        );
+        const preparedModels = hasAnyEfforts
+          ? enrichedModels.map((m) => {
+            if (!isObject(m)) return m;
+            const hasModelEfforts = Array.isArray(m.efforts) && m.efforts.some((e) => typeof e === 'string' && e.trim());
+            return hasModelEfforts ? m : { ...m, efforts: ['default'], defaultEffort: 'default' };
+          })
+          : enrichedModels;
+        const normalized = buildProviderFromDiscovered(
+          OPENCODE_PROVIDER_ID,
+          { models: preparedModels, replaceModels: true },
+          staticOpencode,
+        );
+        if (normalized) {
+          const metaError = typeof raw.error === 'string' && raw.error.trim()
+            ? safeMessage({ message: raw.error }, 'OpenCode catalog error')
+            : undefined;
+          const enriched = {
+            ...normalized,
+            ...(typeof raw.source === 'string' ? { source: raw.source } : {}),
+            ...(raw.updatedAt === null || typeof raw.updatedAt === 'string' ? { updatedAt: raw.updatedAt } : {}),
+            ...(metaError ? { error: metaError } : {}),
+          };
+          lastGoodOpencodeProvider = structuredClone(enriched);
+          return enriched;
+        }
+      }
+      const fallback = lastGoodOpencodeProvider ? structuredClone(lastGoodOpencodeProvider) : staticOpencode;
+      const errText = isObject(raw) && typeof raw.error === 'string' && raw.error.trim()
+        ? safeMessage({ message: raw.error }, 'OpenCode catalog unavailable')
+        : undefined;
+      return errText ? { ...fallback, error: errText, source: 'fallback' } : fallback;
+    } catch (err) {
+      const fallback = lastGoodOpencodeProvider ? structuredClone(lastGoodOpencodeProvider) : staticOpencode;
+      return { ...fallback, error: safeMessage(err, 'OpenCode catalog failed'), source: 'fallback' };
+    }
+  }
+
+  async function attachOpencode(baseCatalog, opencodePromise) {
+    if (!opencodePromise) return baseCatalog;
+    const opencodeProv = await opencodePromise;
+    if (!opencodeProv) return baseCatalog;
+    return {
+      ...baseCatalog,
+      providers: {
+        ...baseCatalog.providers,
+        [OPENCODE_PROVIDER_ID]: opencodeProv,
+      },
+    };
+  }
+
   async function resolveEffectiveCatalog({ force = false, skipAgyCli = false } = {}) {
     if (disposed) {
       return publicCatalog(CATALOG);
     }
+    const opencodePromise = opencodeCatalogService ? resolveOpencodeProvider({ force }) : null;
     if (useAgyCli && !skipAgyCli) {
       const cliTask = triggerAgyCliRefresh({ force });
       if (cliTask && (!agyCliCache.models || force || (nowMs() - agyCliCache.updatedAt) >= agyTtlMs)) {
@@ -1317,17 +1674,17 @@ export function createBoard(boardOptions = {}) {
     const hasCliModels = useAgyCli && Array.isArray(agyCliCache.models) && agyCliCache.models.length > 0;
     if (!discoverFn && !hasCliModels) {
       if (allowedWorkbuddyModels === undefined && subagentModelSelection === undefined) {
-        return publicCatalog(CATALOG);
+        return attachOpencode(publicCatalog(CATALOG), opencodePromise);
       }
       const allowedWbIds = await resolveAllowedWorkbuddyIds({
         allowedWorkbuddyModels,
         subagentModelSelection,
         timeoutMs,
       });
-      return resolveFallbackCatalog(null, allowedWbIds);
+      return attachOpencode(resolveFallbackCatalog(null, allowedWbIds), opencodePromise);
     }
     if (inFlightDiscovery && !hasCliModels) {
-      return inFlightDiscovery;
+      return attachOpencode(await inFlightDiscovery, opencodePromise);
     }
 
     const task = (async () => {
@@ -1406,7 +1763,7 @@ export function createBoard(boardOptions = {}) {
       if (inFlightDiscovery === run) inFlightDiscovery = null;
     });
     inFlightDiscovery = run;
-    return run;
+    return attachOpencode(await run, opencodePromise);
   }
 
   const quota = quotaService ?? createQuotaService({
@@ -1440,10 +1797,19 @@ export function createBoard(boardOptions = {}) {
     }
   }
 
+  function readOpencodeView() {
+    const settings = readOpencodeSettings({ homeDir });
+    return { model: settings.model, exists: settings.exists, error: settings.error };
+  }
+
   // While a save/compensation is in flight, readers keep seeing the pre-save
-  // committed view rather than a TOML value that may still be rolled back.
+  // committed view rather than a config value that may still be rolled back.
   function codexView() {
-    return saveInFlight && saveView ? { ...saveView } : readCodexView();
+    return saveInFlight && saveView ? { ...saveView.codex } : readCodexView();
+  }
+
+  function opencodeView() {
+    return saveInFlight && saveView ? { ...saveView.opencode } : readOpencodeView();
   }
 
   async function getState({ force = false } = {}) {
@@ -1451,24 +1817,41 @@ export function createBoard(boardOptions = {}) {
       quotaSnapshot({ force }),
       resolveEffectiveCatalog({ force }),
     ]);
-    const prefs = reconcileAgainstCatalog(catalog);
+    let prefs = reconcileAgainstCatalog(catalog);
+    // The effective OpenCode model is the one in dsh-opencode-acp's settings file.
+    const ocView = opencodeView();
+    if (!saveInFlight && !ocView.error && ocView.exists
+        && modelInCatalog(OPENCODE_PROVIDER_ID, ocView.model, catalog)
+        && prefs[OPENCODE_PROVIDER_ID].model !== ocView.model) {
+      const adopted = withAdoptedOpencodeModel(prefs[OPENCODE_PROVIDER_ID], ocView.model, catalog);
+      try {
+        store.save({ ...prefs, [OPENCODE_PROVIDER_ID]: adopted }, catalog);
+        prefs = store.get();
+      } catch {
+        // A read-only/unwritable prefs.json must not turn GET /state into a
+        // 500. Return the aligned view in memory; the next writable save (or
+        // the client's next POST) can persist it.
+        prefs = { ...prefs, [OPENCODE_PROVIDER_ID]: adopted };
+      }
+    }
     return {
       ok: true,
       prefs,
       options: publicCatalog(catalog),
       quota: snapshot,
       codex: codexView(),
+      opencode: ocView,
       meta: { name: PACKAGE_NAME, version: PACKAGE_VERSION, now: new Date().toISOString() },
     };
   }
 
-  // Serialize the whole save operation (baseline check, Codex update, prefs
-  // commit, compensation). Overlapping UI saves must not interleave.
+  // Serialize the whole save operation (baseline check, Codex + OpenCode
+  // updates, prefs commit, compensation). Overlapping UI saves must not interleave.
   let saveChain = Promise.resolve();
   function savePrefs(input, options = {}) {
     const task = saveChain.then(async () => {
       saveInFlight = true;
-      saveView = readCodexView();
+      saveView = { codex: readCodexView(), opencode: readOpencodeView() };
       try {
         return await savePrefsInner(input, options);
       } finally {
@@ -1482,8 +1865,14 @@ export function createBoard(boardOptions = {}) {
 
   async function savePrefsInner(input, { base } = {}) {
     const catalog = await resolveEffectiveCatalog();
+    const current = store.get();
+    // Legacy 3-provider callers may omit opencode; keep the stored opencode choice.
+    const opencodeSupplied = isObject(input) && Object.hasOwn(input, OPENCODE_PROVIDER_ID);
+    const effectiveInput = isObject(input) && !opencodeSupplied && isObject(current[OPENCODE_PROVIDER_ID])
+      ? { ...input, [OPENCODE_PROVIDER_ID]: { ...current[OPENCODE_PROVIDER_ID] } }
+      : input;
     // Throws PrefsValidationError (mapped to 400 by the route).
-    const next = normalizePrefs(input, catalog);
+    const next = normalizePrefs(effectiveInput, catalog);
 
     let config;
     try {
@@ -1492,29 +1881,36 @@ export function createBoard(boardOptions = {}) {
       throw new BoardHttpError(500, 'CODEX_CONFIG_UNREADABLE', `Could not read Codex config safely: ${safeMessage(error)}`);
     }
     const diskCodex = { model: config.model, effort: config.effort };
-    const current = store.get();
+    let diskOpencode;
+    try {
+      diskOpencode = readOpencodeSettings({ homeDir });
+      if (diskOpencode.error) {
+        throw new Error(diskOpencode.error);
+      }
+    } catch (error) {
+      throw new BoardHttpError(500, 'OPENCODE_SETTINGS_UNREADABLE', `Could not read OpenCode settings safely: ${safeMessage(error)}`);
+    }
     const baseObject = base === undefined || base === null ? null : base;
     if (baseObject !== null && !isObject(baseObject)) {
       throw new BoardHttpError(400, 'INVALID_BASE', 'base must be an object');
     }
     if (baseObject !== null) {
-      for (const id of PROVIDER_IDS) {
+      for (const id of ['agy', 'codex', 'wb']) {
         if (!Object.hasOwn(baseObject, id)) {
           throw new BoardHttpError(400, 'INVALID_BASE', `base.${id} is required when base is supplied`);
         }
       }
     }
 
-    const final = {
-      agy: { ...next.agy },
-      codex: { ...next.codex },
-      wb: { ...next.wb },
-    };
+    const final = {};
+    for (const id of PROVIDER_IDS) {
+      final[id] = { ...next[id] };
+    }
 
     // Rebase untouched providers onto the current saved values; reject edits
     // made against a baseline that has since moved in another session.
     for (const id of ['agy', 'wb']) {
-      if (!baseObject) continue;
+      if (!baseObject || !Object.hasOwn(baseObject, id)) continue;
       const basePair = pairFromBase(baseObject[id], id);
       if (!samePair(basePair, current[id])) {
         if (samePair(next[id], basePair)) {
@@ -1523,6 +1919,45 @@ export function createBoard(boardOptions = {}) {
           throw new BoardHttpError(409, 'PREFS_CONFLICT', `${id} preferences changed elsewhere; reload and try again`);
         }
       }
+    }
+
+    // OpenCode uses its own on-disk settings file (like Codex), not the
+    // prefs.json conflict loop above.
+    let opencodeApplied = null;
+    let writesOpencode = false;
+    let opencodeExpected;
+    const diskOpencodeModel = modelInCatalog(OPENCODE_PROVIDER_ID, diskOpencode.model, catalog)
+      ? diskOpencode.model
+      : null;
+    const baseOpencodePair = baseObject && Object.hasOwn(baseObject, OPENCODE_PROVIDER_ID)
+      ? pairFromBase(baseObject[OPENCODE_PROVIDER_ID], OPENCODE_PROVIDER_ID)
+      : null;
+    if (baseObject) {
+      if (baseOpencodePair) {
+        const touched = !samePair(next[OPENCODE_PROVIDER_ID], baseOpencodePair);
+        if (touched) {
+          if (baseOpencodePair.model === diskOpencode.model || !diskOpencodeModel) {
+            writesOpencode = true;
+            opencodeExpected = { model: diskOpencode.model };
+            final[OPENCODE_PROVIDER_ID] = { ...next[OPENCODE_PROVIDER_ID] };
+          } else {
+            throw new BoardHttpError(409, 'OPENCODE_SETTINGS_CONFLICT', 'OpenCode settings changed on disk since this page loaded; reload and try again');
+          }
+        } else if (diskOpencodeModel) {
+          final[OPENCODE_PROVIDER_ID] = withAdoptedOpencodeModel(current[OPENCODE_PROVIDER_ID], diskOpencodeModel, catalog);
+        }
+      } else if (diskOpencodeModel) {
+        // Legacy 3-provider base: treat OpenCode as untouched and adopt disk drift.
+        final[OPENCODE_PROVIDER_ID] = withAdoptedOpencodeModel(current[OPENCODE_PROVIDER_ID], diskOpencodeModel, catalog);
+      }
+    } else if (opencodeSupplied && next[OPENCODE_PROVIDER_ID].model !== diskOpencode.model && modelInCatalog(OPENCODE_PROVIDER_ID, next[OPENCODE_PROVIDER_ID].model, catalog)) {
+      writesOpencode = true;
+      opencodeExpected = { model: diskOpencode.model };
+      final[OPENCODE_PROVIDER_ID] = { ...next[OPENCODE_PROVIDER_ID] };
+    } else if (!opencodeSupplied && diskOpencodeModel && current[OPENCODE_PROVIDER_ID].model !== diskOpencodeModel) {
+      // A legacy caller never asked about OpenCode: do not write its stale
+      // prefs copy back over a newer model chosen in dsh-opencode-acp's own UI.
+      final[OPENCODE_PROVIDER_ID] = withAdoptedOpencodeModel(current[OPENCODE_PROVIDER_ID], diskOpencodeModel, catalog);
     }
 
     let codexApplied = null;
@@ -1566,6 +2001,24 @@ export function createBoard(boardOptions = {}) {
     const finalNormalized = normalizePrefs(final, catalog);
     const prefsChanged = !samePrefs(current, finalNormalized);
 
+    async function rollbackCodex() {
+      if (!(writesCodex && codexApplied && codexApplied.changed)) return true;
+      // Restore the actual pre-write disk pair, not the possibly different
+      // value in the normalized prefs store (which may lag disk drift).
+      if (typeof diskCodex.model !== 'string' || typeof diskCodex.effort !== 'string') return false;
+      try {
+        await updateCodexConfig({
+          homeDir,
+          model: diskCodex.model,
+          effort: diskCodex.effort,
+          expected: { model: finalNormalized.codex.model, effort: finalNormalized.codex.effort },
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
     // Apply the Codex change first, checking the expected disk pair on every
     // attempt; the in-memory prefs store is only updated after that succeeds,
     // so getState()/promptText() never expose an uncommitted Codex choice.
@@ -1585,21 +2038,35 @@ export function createBoard(boardOptions = {}) {
       }
     }
 
+    if (writesOpencode) {
+      try {
+        opencodeApplied = await updateOpencodeSettings({
+          homeDir,
+          model: finalNormalized[OPENCODE_PROVIDER_ID].model,
+          expected: opencodeExpected,
+        });
+      } catch (error) {
+        await rollbackCodex();
+        if (error instanceof OpencodeSettingsConflictError || error?.code === 'OPENCODE_SETTINGS_CONFLICT') {
+          throw new BoardHttpError(409, 'OPENCODE_SETTINGS_CONFLICT', 'OpenCode settings changed on disk while saving; reload and try again');
+        }
+        throw new BoardHttpError(500, 'OPENCODE_SETTINGS_FAILED', `Could not update OpenCode settings: ${safeMessage(error)}`);
+      }
+    }
+
     if (prefsChanged) {
       try {
         store.save(finalNormalized, catalog);
       } catch (error) {
-        if (writesCodex && codexApplied && codexApplied.changed) {
+        let opencodeRollbackDetail = null;
+        if (writesOpencode && opencodeApplied && opencodeApplied.changed) {
           let rollbackOk = false;
-          // Restore the actual pre-write disk pair, not the possibly different
-          // value in the normalized prefs store (which may lag disk drift).
-          if (typeof diskCodex.model === 'string' && typeof diskCodex.effort === 'string') {
+          if (typeof diskOpencode.model === 'string' && diskOpencode.model) {
             try {
-              await updateCodexConfig({
+              await updateOpencodeSettings({
                 homeDir,
-                model: diskCodex.model,
-                effort: diskCodex.effort,
-                expected: { model: finalNormalized.codex.model, effort: finalNormalized.codex.effort },
+                model: diskOpencode.model,
+                expected: { model: finalNormalized[OPENCODE_PROVIDER_ID].model },
               });
               rollbackOk = true;
             } catch {
@@ -1607,25 +2074,46 @@ export function createBoard(boardOptions = {}) {
             }
           }
           if (!rollbackOk) {
-            const detail = codexApplied.backupPath
-              ? `restore backup ${codexApplied.backupPath} if needed`
-              : 'no Codex config file existed before the save and the new values could not be rolled back';
-            throw new BoardHttpError(500, 'CODEX_CONFIG_ROLLBACK_FAILED', `Preferences could not be saved after Codex config changed; ${detail}`);
+            opencodeRollbackDetail = opencodeApplied.backupPath
+              ? `restore backup ${opencodeApplied.backupPath} if needed`
+              : 'no OpenCode settings file existed before the save and the new values could not be rolled back';
           }
+        }
+        const codexRolledBack = await rollbackCodex();
+        const codexRollbackDetail = !codexRolledBack
+          ? (codexApplied && codexApplied.backupPath
+            ? `restore backup ${codexApplied.backupPath} if needed`
+            : 'no Codex config file existed before the save and the new values could not be rolled back')
+          : null;
+        if (opencodeRollbackDetail && codexRollbackDetail) {
+          throw new BoardHttpError(500, 'SAVE_ROLLBACK_FAILED', `Preferences could not be saved and both rollbacks failed. OpenCode: ${opencodeRollbackDetail}; Codex: ${codexRollbackDetail}`);
+        }
+        if (opencodeRollbackDetail) {
+          throw new BoardHttpError(500, 'OPENCODE_SETTINGS_ROLLBACK_FAILED', `Preferences could not be saved after OpenCode settings changed; ${opencodeRollbackDetail}`);
+        }
+        if (codexRollbackDetail) {
+          throw new BoardHttpError(500, 'CODEX_CONFIG_ROLLBACK_FAILED', `Preferences could not be saved after Codex config changed; ${codexRollbackDetail}`);
         }
         throw new BoardHttpError(500, 'PREFS_SAVE_FAILED', `Could not save preferences: ${safeMessage(error)}`);
       }
     }
 
-    const view = readCodexView();
+    const codexViewNow = readCodexView();
+    const opencodeViewNow = readOpencodeView();
     return {
       prefs: store.get(),
       options: publicCatalog(catalog),
       codex: {
-        ...view,
+        ...codexViewNow,
         changed: Boolean(codexApplied && codexApplied.changed),
         backupCreated: Boolean(codexApplied && codexApplied.backupPath),
         backupPath: codexApplied && codexApplied.backupPath ? codexApplied.backupPath : null,
+      },
+      opencode: {
+        ...opencodeViewNow,
+        changed: Boolean(opencodeApplied && opencodeApplied.changed),
+        backupCreated: Boolean(opencodeApplied && opencodeApplied.backupPath),
+        backupPath: opencodeApplied && opencodeApplied.backupPath ? opencodeApplied.backupPath : null,
       },
     };
   }
@@ -1655,6 +2143,9 @@ export function createBoard(boardOptions = {}) {
     if (useAgyCli && (provider === undefined || provider === null || provider === 'agy')) {
       triggerAgyCliRefresh({ force: true });
     }
+    if (opencodeCatalogService && (provider === undefined || provider === null)) {
+      try { opencodeCatalogService.invalidate?.(); } catch { /* ignore */ }
+    }
     return quota.refresh(provider === undefined || provider === null ? {} : { provider });
   }
 
@@ -1668,20 +2159,26 @@ export function createBoard(boardOptions = {}) {
     refreshQuota,
     quotaSnapshot,
     promptText: () => {
-      let actual = null;
+      let codexActual = null;
+      let opencodeActual = null;
       if (saveInFlight) {
-        actual = saveView && !saveView.error && saveView.model && saveView.effort
-          ? { model: saveView.model, effort: saveView.effort }
+        codexActual = saveView && !saveView.codex.error && saveView.codex.model && saveView.codex.effort
+          ? { model: saveView.codex.model, effort: saveView.codex.effort }
+          : null;
+        opencodeActual = saveView && !saveView.opencode.error && saveView.opencode.exists && saveView.opencode.model
+          ? { model: saveView.opencode.model }
           : null;
       } else {
         try {
           const c = readCodexConfig({ homeDir });
-          actual = c.model && c.effort ? { model: c.model, effort: c.effort } : null;
+          codexActual = c.model && c.effort ? { model: c.model, effort: c.effort } : null;
         } catch {
-          actual = null;
+          codexActual = null;
         }
+        const oc = readOpencodeSettings({ homeDir });
+        opencodeActual = !oc.error && oc.exists && oc.model ? { model: oc.model } : null;
       }
-      return buildPreferencePrompt(store.get(), actual);
+      return buildPreferencePrompt(store.get(), codexActual, opencodeActual);
     },
   };
 }
@@ -1809,7 +2306,9 @@ function withRouteErrors(handler) {
 }
 
 const CODEX_SUBAGENT_PACKAGE = '@deepseek-ai/dsh-subagent-codex';
+const CODEX_SUBAGENT_ENTRY_IDS = new Set(['subagent-codex']);
 const AGY_LINK_PACKAGES = ['dsh-agy-link', '@deepseek-ai/dsh-agy-link'];
+const AGY_LINK_ENTRY_IDS = new Set(['agy-link']);
 
 function unwrapConfigRef(ref) {
   if (!ref || typeof ref !== 'object') return ref;
@@ -1830,6 +2329,11 @@ function extractStringEnv(rawEnv) {
   return out;
 }
 
+function extractNonEmptyStringEnv(rawEnv) {
+  const parsed = extractStringEnv(rawEnv);
+  return parsed && Object.keys(parsed).length > 0 ? parsed : null;
+}
+
 function collectSyncedConfigObjects(synced) {
   if (!synced || typeof synced !== 'object') return [];
   const objs = [];
@@ -1848,9 +2352,46 @@ function collectSyncedConfigObjects(synced) {
   return objs;
 }
 
-function resolvePackageConfigCandidates(ctx, packageNames, configServiceOverride) {
+function isEntryDisabled(entry) {
+  if (!entry || typeof entry !== 'object') return true;
+  if (typeof entry.disabled === 'boolean') return entry.disabled;
+  if (typeof entry.options?.disabled === 'boolean') return entry.options.disabled;
+  return false;
+}
+
+function matchesPackageEntry(entry, packageNamesSet, entryIdsSet) {
+  if (!entry || isEntryDisabled(entry)) return false;
+  const name = typeof entry.options?.name === 'string' ? entry.options.name.trim() : '';
+  if (name) return packageNamesSet.has(name);
+  const id = typeof entry.options?.id === 'string' ? entry.options.id.trim() : '';
+  return Boolean(entryIdsSet && id && entryIdsSet.has(id));
+}
+
+function collectEntryConfigs(entry) {
+  const out = [];
+  const seen = new Set();
+  const push = (cfg) => {
+    if (isObject(cfg) && !seen.has(cfg)) {
+      seen.add(cfg);
+      out.push(cfg);
+    }
+  };
+  // In Cordis + cordis-plugin-loader, Fiber#effectiveConfig holds the resolved
+  // config (with `!!js` expressions evaluated and schema defaults applied),
+  // while Fiber#config / Fiber#rawConfig / Entry#options.config hold raw input.
+  push(entry?.fiber?.effectiveConfig);
+  push(entry?.fiber?.config);
+  push(entry?.fiber?.rawConfig);
+  push(entry?.options?.config);
+  return out;
+}
+
+function resolvePackageConfigCandidates(ctx, packageNames, configServiceOverride, { entryIds } = {}) {
   const candidates = [];
   const names = new Set(Array.isArray(packageNames) ? packageNames : [packageNames]);
+  const ids = entryIds instanceof Set
+    ? entryIds
+    : (Array.isArray(entryIds) ? new Set(entryIds) : null);
 
   try {
     const configSvc = configServiceOverride !== undefined
@@ -1875,10 +2416,12 @@ function resolvePackageConfigCandidates(ctx, packageNames, configServiceOverride
       if (Array.isArray(rows)) {
         for (const row of rows) {
           const entry = row && row.entry;
-          if (!entry || entry.disabled || !names.has(entry.options?.name)) continue;
+          if (!matchesPackageEntry(entry, names, ids)) continue;
+          const entryConfigs = collectEntryConfigs(entry);
           candidates.push({
             kind: 'editorRow',
-            entryConfig: entry.fiber?.config ?? entry.options?.config,
+            entryConfig: entryConfigs[0],
+            entryConfigs,
             inherited: row.inherited,
             override: row.override,
           });
@@ -1889,10 +2432,12 @@ function resolvePackageConfigCandidates(ctx, packageNames, configServiceOverride
       const entries = configEditor.entries();
       if (Array.isArray(entries)) {
         for (const entry of entries) {
-          if (!entry || entry.disabled || !names.has(entry.options?.name)) continue;
+          if (!matchesPackageEntry(entry, names, ids)) continue;
+          const entryConfigs = collectEntryConfigs(entry);
           candidates.push({
             kind: 'entry',
-            entryConfig: entry.fiber?.config ?? entry.options?.config,
+            entryConfig: entryConfigs[0],
+            entryConfigs,
           });
         }
       }
@@ -1905,18 +2450,327 @@ function resolvePackageConfigCandidates(ctx, packageNames, configServiceOverride
     const loader = typeof ctx?.get === 'function' ? ctx.get('loader') : undefined;
     if (loader && typeof loader.entries === 'function') {
       for (const entry of loader.entries()) {
-        if (!entry || entry.disabled || !names.has(entry.options?.name)) continue;
+        if (!matchesPackageEntry(entry, names, ids)) continue;
+        const entryConfigs = collectEntryConfigs(entry);
         candidates.push({
           kind: 'entry',
-          entryConfig: entry.fiber?.config ?? entry.options?.config,
+          entryConfig: entryConfigs[0],
+          entryConfigs,
         });
       }
     }
   } catch {
-    // Fall back to process.env / pool.json.
+    // Fall back to profile patch files / process.env / pool.json.
   }
 
   return candidates;
+}
+
+function stripYamlInlineComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        if (line[i + 1] === "'") {
+          i++;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === '"') {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
+      return line.slice(0, i).trimEnd();
+    }
+  }
+  return line.trimEnd();
+}
+
+function parseYamlPatchScalar(raw) {
+  const s = String(raw ?? '').trim();
+  if (s === '') return { empty: true };
+  if (/^!![a-zA-Z0-9_-]+(?:\s|$)/.test(s)) return { jsExpr: true };
+  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+    return { value: s.slice(1, -1).replace(/''/g, "'") };
+  }
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    const inner = s.slice(1, -1).replace(/\\([\\"/bfnrt])/g, (_m, esc) => {
+      switch (esc) {
+        case '\\': return '\\';
+        case '"': return '"';
+        case '/': return '/';
+        case 'b': return '\b';
+        case 'f': return '\f';
+        case 'n': return '\n';
+        case 'r': return '\r';
+        case 't': return '\t';
+        default: return esc;
+      }
+    });
+    return { value: inner };
+  }
+  if (s === '~' || s === 'null') return { empty: true };
+  return { value: s };
+}
+
+function splitYamlKeyVal(text) {
+  const idx = text.indexOf(':');
+  if (idx <= 0) return null;
+  if (idx + 1 < text.length && !/\s/.test(text[idx + 1])) return null;
+  const keyRaw = text.slice(0, idx).trim();
+  const parsedKey = parseYamlPatchScalar(keyRaw);
+  if (parsedKey.empty || parsedKey.jsExpr || !parsedKey.value) return null;
+  return {
+    key: parsedKey.value,
+    rawVal: text.slice(idx + 1).trim(),
+  };
+}
+
+function parsePatchEntriesFromYaml(text) {
+  const clean = stripAnsiAndBom(String(text || ''));
+  const lines = clean.split(/\r?\n/);
+  const entries = [];
+  let rootDashIndent = null;
+  let currentRoot = null;
+  let currentItem = null;
+  let insertPropIndent = null;
+  let insertDashIndent = null;
+  let configIndent = null;
+  let envIndent = null;
+
+  const finalizeItem = () => {
+    if (currentItem) {
+      entries.push(currentItem);
+      currentItem = null;
+    }
+    configIndent = null;
+    envIndent = null;
+  };
+
+  const finalizeRoot = () => {
+    finalizeItem();
+    currentRoot = null;
+    insertPropIndent = null;
+    insertDashIndent = null;
+  };
+
+  const applyEntryProperty = (item, key, rawVal, propIndent) => {
+    if (key === 'id') {
+      const p = parseYamlPatchScalar(rawVal);
+      if (!p.empty && !p.jsExpr) item.id = p.value;
+    } else if (key === 'name') {
+      const p = parseYamlPatchScalar(rawVal);
+      if (!p.empty && !p.jsExpr) item.name = p.value;
+    } else if (key === 'disabled') {
+      const p = parseYamlPatchScalar(rawVal);
+      if (!p.empty && !p.jsExpr) {
+        if (p.value === 'true') item.disabled = true;
+        else if (p.value === 'false') item.disabled = false;
+      }
+    } else if (key === 'config') {
+      item.hasConfig = true;
+      configIndent = propIndent;
+      envIndent = null;
+    }
+  };
+
+  for (const rawLine of lines) {
+    const line = stripYamlInlineComment(rawLine);
+    if (line.trim() === '') continue;
+    const indentMatch = line.match(/^(\s*)(.*)$/);
+    const indent = indentMatch ? indentMatch[1].length : 0;
+    const trimmed = indentMatch ? indentMatch[2] : line.trim();
+
+    if (trimmed === '-' || /^-\s+/.test(trimmed)) {
+      const afterDash = trimmed === '-' ? '' : trimmed.slice(1).trim();
+      if (rootDashIndent === null || indent <= rootDashIndent) {
+        if (rootDashIndent === null) rootDashIndent = indent;
+        finalizeRoot();
+        const kv = splitYamlKeyVal(afterDash);
+        if (kv && kv.key === 'insert') {
+          currentRoot = { kind: 'insert', dashIndent: indent };
+          insertPropIndent = indent + 2;
+        } else {
+          currentRoot = { kind: 'entry', dashIndent: indent };
+          currentItem = {
+            id: '',
+            name: '',
+            disabled: undefined,
+            hasConfig: false,
+            env: {},
+            dashIndent: indent,
+            propIndent: null,
+          };
+          if (kv) {
+            currentItem.propIndent = indent + 2;
+            applyEntryProperty(currentItem, kv.key, kv.rawVal, indent + 2);
+          }
+        }
+        continue;
+      }
+      if (currentRoot?.kind === 'insert' && insertPropIndent !== null && indent >= insertPropIndent) {
+        if (insertDashIndent === null || indent === insertDashIndent) {
+          insertDashIndent = indent;
+          finalizeItem();
+          currentItem = {
+            id: '',
+            name: '',
+            disabled: undefined,
+            hasConfig: false,
+            env: {},
+            dashIndent: indent,
+            propIndent: null,
+          };
+          const kv = splitYamlKeyVal(afterDash);
+          if (kv) {
+            currentItem.propIndent = indent + 2;
+            applyEntryProperty(currentItem, kv.key, kv.rawVal, indent + 2);
+          }
+          continue;
+        }
+      }
+    }
+
+    if (currentRoot?.kind === 'insert' && !currentItem) {
+      const kv = splitYamlKeyVal(trimmed);
+      if (kv && kv.key === 'insert' && indent > currentRoot.dashIndent) {
+        insertPropIndent = indent;
+      }
+      continue;
+    }
+
+    if (!currentItem) continue;
+    if (indent <= currentItem.dashIndent) {
+      finalizeItem();
+      continue;
+    }
+    if (currentItem.propIndent === null) {
+      currentItem.propIndent = indent;
+    }
+
+    if (envIndent !== null && indent <= envIndent) {
+      envIndent = null;
+    }
+    if (configIndent !== null && indent <= configIndent) {
+      configIndent = null;
+      envIndent = null;
+    }
+
+    const kv = splitYamlKeyVal(trimmed);
+    if (!kv) continue;
+
+    if (envIndent !== null && indent > envIndent) {
+      const parsedVal = parseYamlPatchScalar(kv.rawVal);
+      if (!parsedVal.empty && !parsedVal.jsExpr && typeof parsedVal.value === 'string') {
+        currentItem.env[kv.key] = parsedVal.value;
+      }
+      continue;
+    }
+
+    if (configIndent !== null && indent > configIndent) {
+      if (kv.key === 'env' && (kv.rawVal === '' || kv.rawVal === '{}')) {
+        envIndent = indent;
+      }
+      continue;
+    }
+
+    if (indent === currentItem.propIndent) {
+      if (kv.key === 'insert') {
+        currentRoot = { kind: 'insert', dashIndent: currentItem.dashIndent };
+        insertPropIndent = indent;
+        currentItem = null;
+        continue;
+      }
+      applyEntryProperty(currentItem, kv.key, kv.rawVal, indent);
+    }
+  }
+
+  finalizeRoot();
+  return entries;
+}
+
+function resolveCodexPatchPaths(ctx, { homeDir, env } = {}) {
+  const paths = [];
+  const pushUnique = (p) => {
+    if (typeof p === 'string' && p.trim() && !paths.includes(p)) {
+      paths.push(p);
+    }
+  };
+
+  let profileContext;
+  try {
+    profileContext = typeof ctx?.get === 'function' ? ctx.get('profileContext') : undefined;
+  } catch {
+    profileContext = undefined;
+  }
+
+  if (isObject(profileContext)) {
+    if (typeof profileContext.patchPath === 'string' && profileContext.patchPath.trim()) {
+      pushUnique(profileContext.patchPath);
+    } else if (typeof profileContext.dir === 'string' && profileContext.dir.trim()) {
+      pushUnique(join(profileContext.dir, 'cordis.patch.yml'));
+    }
+    if (typeof profileContext.home === 'string' && profileContext.home.trim()) {
+      pushUnique(join(profileContext.home, 'cordis.patch.yml'));
+    }
+    if (Array.isArray(profileContext.overlayPaths)) {
+      for (const overlay of profileContext.overlayPaths) {
+        pushUnique(overlay);
+      }
+    }
+  } else if (typeof homeDir === 'string' && homeDir.trim()) {
+    const profileDir = isObject(env) && typeof env.DSH_PROFILE_DIR === 'string' && env.DSH_PROFILE_DIR.trim()
+      ? env.DSH_PROFILE_DIR.trim()
+      : join(homeDir, '.dsh', 'profiles', 'desktop');
+    pushUnique(join(profileDir, 'cordis.patch.yml'));
+    pushUnique(join(homeDir, '.dsh', 'cordis.patch.yml'));
+  }
+
+  return paths;
+}
+
+function resolvePackageEnvFromPatchFiles(patchPaths, packageNames, entryIds) {
+  if (!Array.isArray(patchPaths) || patchPaths.length === 0) return undefined;
+  const names = new Set(Array.isArray(packageNames) ? packageNames : [packageNames]);
+  const ids = entryIds instanceof Set
+    ? entryIds
+    : (Array.isArray(entryIds) ? new Set(entryIds) : null);
+
+  let resolvedEnv;
+  for (const filePath of patchPaths) {
+    let text;
+    try {
+      if (!existsSync(filePath)) continue;
+      text = readFileSync(filePath, 'utf8');
+    } catch {
+      continue;
+    }
+    const items = parsePatchEntriesFromYaml(text);
+    for (const item of items) {
+      const nameMatch = item.name ? names.has(item.name) : false;
+      const idMatch = !item.name && item.id && ids ? ids.has(item.id) : false;
+      if (!nameMatch && !idMatch) continue;
+      if (item.disabled === true) {
+        resolvedEnv = undefined;
+        continue;
+      }
+      if (item.hasConfig) {
+        resolvedEnv = Object.keys(item.env).length > 0 ? { ...item.env } : undefined;
+      }
+    }
+  }
+  return resolvedEnv && Object.keys(resolvedEnv).length > 0 ? resolvedEnv : undefined;
 }
 
 function resolveAgyLinkConfig(ctx, configServiceOverride) {
@@ -1932,17 +2786,21 @@ function resolveAgyLinkConfig(ctx, configServiceOverride) {
     }
   };
 
-  for (const candidate of resolvePackageConfigCandidates(ctx, AGY_LINK_PACKAGES, configServiceOverride)) {
+  for (const candidate of resolvePackageConfigCandidates(ctx, AGY_LINK_PACKAGES, configServiceOverride, { entryIds: AGY_LINK_ENTRY_IDS })) {
     if (candidate.kind === 'synced') {
       for (const obj of collectSyncedConfigObjects(candidate.synced)) {
         applyObj(obj);
       }
     } else if (candidate.kind === 'editorRow') {
-      applyObj(candidate.entryConfig);
+      for (const cfg of candidate.entryConfigs ?? [candidate.entryConfig]) {
+        applyObj(cfg);
+      }
       applyObj(candidate.override);
       applyObj(candidate.inherited);
     } else {
-      applyObj(candidate.entryConfig);
+      for (const cfg of candidate.entryConfigs ?? [candidate.entryConfig]) {
+        applyObj(cfg);
+      }
     }
     if (result.agyBin && result.proxyUrl) break;
   }
@@ -1951,7 +2809,7 @@ function resolveAgyLinkConfig(ctx, configServiceOverride) {
 
 function extractEnvFromSyncedConfig(synced) {
   for (const obj of collectSyncedConfigObjects(synced)) {
-    const parsed = extractStringEnv(obj.env);
+    const parsed = extractNonEmptyStringEnv(obj.env);
     if (parsed !== null) return parsed;
   }
   return null;
@@ -1960,26 +2818,43 @@ function extractEnvFromSyncedConfig(synced) {
 /**
  * Resolve the Codex subagent environment (e.g. proxy env vars) from DSH's
  * `@deepseek-ai/dsh-subagent-codex` configuration without hardcoding ports.
+ *
+ * Resolution order:
+ * 1. `config.resolveConfigByPackage` (`SyncedConfig` when `env` is present and non-empty)
+ * 2. `configEditor.configuration()` / `configEditor.entries()` (`Fiber#effectiveConfig`,
+ *    `Fiber#config`/`rawConfig`, `Entry#options.config`, and `inherited`/`override` layers)
+ * 3. `loader.entries()` (`Fiber#effectiveConfig`, `Fiber#config`/`rawConfig`, `Entry#options.config`)
+ * 4. Profile/home/overlay `cordis.patch.yml` fallback via `profileContext` (or explicit `homeDir`)
+ *    when `@deepseek-ai/dsh-subagent-codex` is not mounted in `loader` / `configEditor`.
  */
-export function resolveCodexEnv(ctx, configServiceOverride) {
-  for (const candidate of resolvePackageConfigCandidates(ctx, CODEX_SUBAGENT_PACKAGE, configServiceOverride)) {
+export function resolveCodexEnv(ctx, configServiceOverride, options = {}) {
+  for (const candidate of resolvePackageConfigCandidates(ctx, CODEX_SUBAGENT_PACKAGE, configServiceOverride, { entryIds: CODEX_SUBAGENT_ENTRY_IDS })) {
     if (candidate.kind === 'synced') {
       const env = extractEnvFromSyncedConfig(candidate.synced);
       if (env) return env;
     } else if (candidate.kind === 'editorRow') {
-      const effectiveEnv = extractStringEnv(candidate.entryConfig?.env);
-      if (effectiveEnv) return effectiveEnv;
+      for (const cfg of candidate.entryConfigs ?? [candidate.entryConfig]) {
+        const effectiveEnv = extractNonEmptyStringEnv(cfg?.env);
+        if (effectiveEnv) return effectiveEnv;
+      }
       const inheritedEnv = extractStringEnv(candidate.inherited?.env) || {};
       const overrideEnv = extractStringEnv(candidate.override?.env) || {};
-      if (Object.keys(inheritedEnv).length > 0 || Object.keys(overrideEnv).length > 0) {
-        return { ...inheritedEnv, ...overrideEnv };
+      const merged = { ...inheritedEnv, ...overrideEnv };
+      if (Object.keys(merged).length > 0) {
+        return merged;
       }
     } else {
-      const env = extractStringEnv(candidate.entryConfig?.env);
-      if (env) return env;
+      for (const cfg of candidate.entryConfigs ?? [candidate.entryConfig]) {
+        const env = extractNonEmptyStringEnv(cfg?.env);
+        if (env) return env;
+      }
     }
   }
-  return undefined;
+
+  const patchPaths = Array.isArray(options?.patchPaths)
+    ? options.patchPaths
+    : resolveCodexPatchPaths(ctx, options);
+  return resolvePackageEnvFromPatchFiles(patchPaths, [CODEX_SUBAGENT_PACKAGE], CODEX_SUBAGENT_ENTRY_IDS);
 }
 
 export const inject = ['webServer'];
@@ -1989,11 +2864,21 @@ export const inject = ['webServer'];
  */
 export function apply(ctx, config = {}) {
   const configOverride = config && typeof config === 'object' ? config.config : undefined;
+  const configuredHomeDir = config && typeof config === 'object' && typeof config.homeDir === 'string' && config.homeDir
+    ? config.homeDir
+    : undefined;
+  const codexPatchHomeDir = configuredHomeDir ?? homedir();
+  const codexBaseEnv = config && typeof config === 'object' && config.quotaOptions && typeof config.quotaOptions === 'object'
+    ? config.quotaOptions.env
+    : undefined;
   const options = {
     getCredential: (name) => resolveCredential(ctx, name),
     llm: () => (typeof ctx.get === 'function' ? ctx.get('llm') : undefined),
     subagentModelSelection: () => (typeof ctx.get === 'function' ? ctx.get('subagentModelSelection') : undefined),
-    codexEnv: () => resolveCodexEnv(ctx, configOverride),
+    codexEnv: () => resolveCodexEnv(ctx, configOverride, {
+      homeDir: codexPatchHomeDir,
+      env: codexBaseEnv ?? process.env,
+    }),
   };
   // These optional overrides are mainly useful for isolated integration tests;
   // the bundle's cordis.patch.yml passes no config.
@@ -2033,6 +2918,23 @@ export function apply(ctx, config = {}) {
     if (Number.isFinite(config.agyModelsWaitMs) && config.agyModelsWaitMs >= 0) {
       options.agyModelsWaitMs = config.agyModelsWaitMs;
     }
+    if (config.opencodeCatalog !== undefined) options.opencodeCatalog = config.opencodeCatalog;
+    if (config.opencodeCliEnabled !== undefined) options.opencodeCliEnabled = Boolean(config.opencodeCliEnabled);
+    if (config.runOpencode !== undefined) options.runOpencode = config.runOpencode;
+    if (typeof config.opencodeCommand === 'string' && config.opencodeCommand) options.opencodeCommand = config.opencodeCommand;
+    if (config.opencodeEnv !== undefined) options.opencodeEnv = config.opencodeEnv;
+    if (Number.isFinite(config.opencodeCacheTtlMs) && config.opencodeCacheTtlMs >= 0) {
+      options.opencodeCacheTtlMs = config.opencodeCacheTtlMs;
+    }
+    if (Number.isFinite(config.opencodeTimeoutMs) && config.opencodeTimeoutMs > 0) {
+      options.opencodeTimeoutMs = config.opencodeTimeoutMs;
+    }
+    if (typeof config.opencodePlatform === 'string' && config.opencodePlatform) options.opencodePlatform = config.opencodePlatform;
+    if (config.opencodeSpawnImpl !== undefined) options.opencodeSpawnImpl = config.opencodeSpawnImpl;
+    if (typeof config.resolveModelInfo === 'function') options.resolveModelInfo = config.resolveModelInfo;
+    if (Number.isFinite(config.opencodeModelInfoTimeoutMs) && config.opencodeModelInfoTimeoutMs > 0) {
+      options.opencodeModelInfoTimeoutMs = config.opencodeModelInfoTimeoutMs;
+    }
     if (typeof config.now === 'function') options.now = config.now;
   }
 
@@ -2046,6 +2948,9 @@ export function apply(ctx, config = {}) {
   );
   if (options.agyCliEnabled === undefined && options.runAgyModels === undefined && options.agySpawnImpl === undefined) {
     options.agyCliEnabled = !hasTestIsolationOverrides;
+  }
+  if (options.opencodeCliEnabled === undefined && options.opencodeCatalog === undefined && options.runOpencode === undefined) {
+    options.opencodeCliEnabled = !hasTestIsolationOverrides;
   }
 
   options.agyEnvResolver = () => resolveAgyEnvAndBin({
@@ -2130,10 +3035,16 @@ export function apply(ctx, config = {}) {
         return sendJson(res, 400, { ok: false, error: { code: 'INVALID_PREFS', message: 'Request body must contain a prefs object' } });
       }
       const input = body.prefs;
-      for (const id of PROVIDER_IDS) {
+      for (const id of ['agy', 'codex', 'wb']) {
         const pair = input[id];
         if (!isObject(pair) || typeof pair.model !== 'string' || typeof pair.effort !== 'string') {
           return sendJson(res, 400, { ok: false, error: { code: 'INVALID_PREFS', message: `prefs.${id} must contain string model and effort` } });
+        }
+      }
+      if (Object.hasOwn(input, OPENCODE_PROVIDER_ID)) {
+        const pair = input[OPENCODE_PROVIDER_ID];
+        if (!isObject(pair) || typeof pair.model !== 'string' || typeof pair.effort !== 'string') {
+          return sendJson(res, 400, { ok: false, error: { code: 'INVALID_PREFS', message: `prefs.${OPENCODE_PROVIDER_ID} must contain string model and effort` } });
         }
       }
       const base = Object.hasOwn(body, 'base') ? body.base : undefined;
@@ -2153,6 +3064,7 @@ export function apply(ctx, config = {}) {
         ok: true,
         prefs: result.prefs,
         codex: result.codex,
+        opencode: result.opencode,
         options: result.options,
       });
     }),

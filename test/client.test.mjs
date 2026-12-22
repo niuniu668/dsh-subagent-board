@@ -30,7 +30,7 @@ test('static checks: no @deepseek-ai imports, no portals/fixed overlays, no hard
   assert.doesNotMatch(source, /createPortal/);
   assert.doesNotMatch(source, /position:\s*fixed/i);
   assert.doesNotMatch(source, /document\.body\.append/);
-  assert.doesNotMatch(source, /gemini-4-hydrogen|gpt-6\.3-astra|deepseek-v4\.1-flash/);
+  assert.doesNotMatch(source, /gemini-4-hydrogen|gpt-6\.3-astra|deepseek-v4\.1-flash|subq-savant-1\.4-free|big-pickle|muse-ember|flint-v1\.1|iceman-free|hy4-flash-free|mimo-v2\.6|nemotron-3\.5|tinsel-alpha|tidepool-alpha/);
 });
 
 test('static checks: theme tokens only, no hardcoded colors, accessibility attributes present', () => {
@@ -428,6 +428,7 @@ test('pure helpers: fetchJson strictness and payload validation', async () => {
       agy: { model: 'a1', effort: 'high' },
       codex: { model: 'c1', effort: 'high' },
       wb: { model: 'w1', effort: 'low' },
+      opencode: { model: 'opencode/m1', effort: 'default' },
     }),
     true
   );
@@ -1108,4 +1109,502 @@ test('rendered codex card shows stale warning for expired snapshot and updates v
   assert.ok(ui3.has('95% used'));
 
   cleanups.forEach((fn) => fn());
+});
+
+test('opencode provider row: PROVIDER_ORDER, i18n keys, dynamic rendering, and disabled effort dropdown', async () => {
+  const mod = loadClientModule({
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    async fetch() {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          ok: true,
+          prefs: {
+            agy: { model: 'a1', effort: 'high' },
+            codex: { model: 'c1', effort: 'high' },
+            wb: { model: 'w1', effort: 'low' },
+            opencode: { model: 'opencode/dyn-free', effort: 'default' },
+          },
+          options: {
+            providers: {
+              agy: { label: 'agy', models: [{ id: 'a1', label: 'A1' }], efforts: ['high'], defaultPrefs: { model: 'a1', effort: 'high' } },
+              codex: { label: 'codex', models: [{ id: 'c1', label: 'C1' }], efforts: ['high'], defaultPrefs: { model: 'c1', effort: 'high' } },
+              wb: { label: 'wb', models: [{ id: 'w1', label: 'W1' }], efforts: ['low'], defaultPrefs: { model: 'w1', effort: 'low' } },
+              opencode: {
+                label: 'OpenCode',
+                models: [
+                  { id: 'opencode/dyn-free', label: 'dyn-free (free)', contextWindow: 4194304, defaultMaxTokens: 131072 },
+                  { id: 'opencode/dyn-alt', label: 'dyn-alt' },
+                ],
+                efforts: ['default'],
+                defaultPrefs: { model: 'opencode/dyn-free', effort: 'default' },
+                noteKey: 'note.opencode',
+              },
+            },
+          },
+          quota: {
+            updatedAt: '2026-12-21T12:00:00Z',
+            items: [
+              { id: 'opencode-go', label: 'OpenCode Go', ok: true, windows: [{ id: 'rolling', name: '5h', usedPercent: 10 }] },
+            ],
+          },
+        }),
+      };
+    },
+  });
+
+  const h = mod.factory(createFakeReact().fakeRequire).__test;
+  assert.deepEqual(Array.from(h.PROVIDER_ORDER), ['agy', 'codex', 'wb', 'opencode']);
+  assert.equal(h.DICTS.zh['provider.opencode'], 'OpenCode');
+  assert.equal(h.DICTS.en['provider.opencode'], 'OpenCode');
+  assert.ok(h.DICTS.zh['note.opencode'] && h.DICTS.en['note.opencode']);
+  assert.equal(h.DICTS.zh['prefs.effortDefault'], '默认');
+  assert.equal(h.DICTS.en['prefs.effortDefault'], 'Default');
+  assert.equal(h.DICTS.zh['prefs.effortAcpManaged'], '由 ACP 托管');
+  assert.equal(h.DICTS.en['prefs.effortAcpManaged'], 'Managed by ACP');
+  assert.ok(h.DICTS.zh['prefs.effortAcpManagedTitle'] && h.DICTS.en['prefs.effortAcpManagedTitle']);
+  assert.equal(h.DICTS.zh['opencode.contextUnknown'], '上下文未知');
+  assert.equal(h.DICTS.en['opencode.contextUnknown'], 'Context unknown');
+
+  assert.equal(h.shouldDisableEffortSelect('opencode', []), true);
+  assert.equal(h.shouldDisableEffortSelect('opencode', ['default']), true);
+  assert.equal(h.shouldDisableEffortSelect('opencode', ['low', 'high']), false);
+  assert.equal(h.shouldDisableEffortSelect('wb', []), true);
+  assert.equal(h.shouldDisableEffortSelect('wb', ['low', 'high', 'max']), false);
+
+  // Token formatting and context metadata helpers
+  assert.equal(h.formatTokenCount(4194304), '4M');
+  assert.equal(h.formatTokenCount(1048576), '1M');
+  assert.equal(h.formatTokenCount(1000000), '1M');
+  assert.equal(h.formatTokenCount(1500000), '1.5M');
+  assert.equal(h.formatTokenCount(262144), '256K');
+  assert.equal(h.formatTokenCount(200000), '200K');
+  assert.equal(h.formatTokenCount(131072), '128K');
+  assert.equal(h.formatTokenCount(65536), '64K');
+  assert.equal(h.formatTokenCount(32000), '32K');
+  assert.equal(h.formatTokenCount(512), '512');
+  assert.equal(h.formatTokenCount(0), '');
+  assert.equal(h.formatTokenCount(-10), '');
+  assert.equal(h.formatTokenCount(null), '');
+
+  const trZh = h.createTranslator({ getLocale: () => 'zh-CN' });
+  const trEn = h.createTranslator({ getLocale: () => 'en-US' });
+  const knownZh = h.getOpencodeContextMeta({ contextWindow: 4194304, defaultMaxTokens: 131072 }, trZh);
+  assert.equal(knownZh.text, '上下文 4M');
+  assert.match(knownZh.title, /4M.*128K/);
+  const knownEn = h.getOpencodeContextMeta({ contextWindow: 200000 }, trEn);
+  assert.equal(knownEn.text, 'Context 200K');
+  assert.equal(knownEn.known, true);
+  const unknownEn = h.getOpencodeContextMeta({}, trEn);
+  assert.equal(unknownEn.text, 'Context unknown');
+  assert.equal(unknownEn.known, false);
+
+  // Rendered 4th row shows dynamic OpenCode models, read-only context badge, and disabled "Managed by ACP" effort dropdown
+  const hooks = [], effects = [];
+  let pos;
+  const react = {
+    ...createFakeReact().fakeRequire('react'),
+    createElement: (type, props, ...children) => ({ type, props, children: children.flat(Infinity) }),
+    useState(init) {
+      const i = pos++;
+      if (!(i in hooks)) hooks[i] = typeof init === 'function' ? init() : init;
+      return [hooks[i], (next) => { hooks[i] = typeof next === 'function' ? next(hooks[i]) : next; }];
+    },
+    useRef(init) { return hooks[pos++] ??= { current: init }; },
+    useEffect(fn) { effects.push(fn); },
+  };
+  let Board;
+  mod.factory(() => react).apply({
+    locale: { current: 'en' },
+    slots: { inject(_s, fn) { fn(); }, register(_m, c) { Board = c; } },
+  });
+  const render = () => {
+    pos = 0;
+    const nodes = [];
+    const visit = (node) => {
+      if (node && typeof node === 'object') {
+        nodes.push(node);
+        if (Array.isArray(node.children)) node.children.forEach(visit);
+      }
+    };
+    visit(Board());
+    return nodes;
+  };
+  render();
+  const cleanups = effects.map((fn) => fn()).filter(Boolean);
+  await tick();
+  const nodes = render();
+
+  const modelSelect = nodes.find((n) => n.type === 'select' && n.props['aria-label'] === 'OpenCode model');
+  const effortSelect = nodes.find((n) => n.type === 'select' && n.props['aria-label'] === 'OpenCode reasoning effort');
+  assert.ok(modelSelect, 'expected OpenCode model select');
+  assert.ok(effortSelect, 'expected OpenCode reasoning effort select');
+  assert.equal(modelSelect.props.value, 'opencode/dyn-free');
+  assert.equal(modelSelect.props.disabled, false);
+  assert.ok(modelSelect.children.some((opt) => opt && opt.props && opt.props.value === 'opencode/dyn-alt'));
+  assert.equal(effortSelect.props.disabled, true);
+  assert.equal(effortSelect.props.value, 'default');
+  assert.match(effortSelect.props.title, /subagent_opencode/);
+  assert.match(effortSelect.props.title, /dsh-opencode-acp/);
+  assert.doesNotMatch(effortSelect.props.title, /external_agents|\/external-agents|acp-opencode/);
+  assert.ok(effortSelect.children.some((opt) => opt && opt.children && opt.children.includes('Managed by ACP')));
+
+  // Context badge renders formatted capacity with static metadata title
+  const ctxBadge = nodes.find((n) => n.type === 'span' && typeof n.props.className === 'string' && n.props.className.includes('sb-context-badge'));
+  assert.ok(ctxBadge, 'expected OpenCode context badge');
+  assert.ok(ctxBadge.children.includes('Context 4M'));
+  assert.match(ctxBadge.props.title, /128K/);
+
+  // OpenCode Go quota card remains intact
+  assert.ok(nodes.some((n) => Array.isArray(n.children) && n.children.includes('OpenCode Go')));
+  // OpenCode note names the new delegation tool/settings file and does not
+  // resurrect the removed external_agents plugin or its acp-opencode route.
+  assert.ok(
+    nodes.some((n) => Array.isArray(n.children) && n.children.some((x) => typeof x === 'string'
+      && x.includes('~/.dsh/opencode-acp/settings.json') && x.includes('subagent_opencode')))
+  );
+  const flat = [];
+  for (const n of nodes) for (const c of (Array.isArray(n.children) ? n.children : [])) if (typeof c === 'string') flat.push(c);
+  const flatText = flat.join('\n');
+  assert.doesNotMatch(flatText, /external_agents|\/external-agents|acp-opencode/);
+  cleanups.forEach((fn) => fn());
+});
+
+test('opencode empty efforts array disables dropdown and renders Managed by ACP + unknown context in zh', async () => {
+  const mod = loadClientModule({
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    async fetch() {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          ok: true,
+          prefs: {
+            agy: { model: 'a1', effort: 'high' },
+            codex: { model: 'c1', effort: 'high' },
+            wb: { model: 'w1', effort: 'low' },
+            opencode: { model: 'opencode/no-eff', effort: 'default' },
+          },
+          options: {
+            providers: {
+              agy: { label: 'agy', models: [{ id: 'a1', label: 'A1' }], efforts: ['high'], defaultPrefs: { model: 'a1', effort: 'high' } },
+              codex: { label: 'codex', models: [{ id: 'c1', label: 'C1' }], efforts: ['high'], defaultPrefs: { model: 'c1', effort: 'high' } },
+              wb: { label: 'wb', models: [{ id: 'w1', label: 'W1' }], efforts: ['low'], defaultPrefs: { model: 'w1', effort: 'low' } },
+              opencode: {
+                label: 'OpenCode',
+                models: [{ id: 'opencode/no-eff', label: 'no-eff' }],
+                efforts: [],
+                defaultPrefs: { model: 'opencode/no-eff', effort: 'default' },
+              },
+            },
+          },
+          quota: { updatedAt: null, items: [] },
+        }),
+      };
+    },
+  });
+  const hooks = [], effects = [];
+  let pos;
+  const react = {
+    ...createFakeReact().fakeRequire('react'),
+    createElement: (type, props, ...children) => ({ type, props, children: children.flat(Infinity) }),
+    useState(init) {
+      const i = pos++;
+      if (!(i in hooks)) hooks[i] = typeof init === 'function' ? init() : init;
+      return [hooks[i], (next) => { hooks[i] = typeof next === 'function' ? next(hooks[i]) : next; }];
+    },
+    useRef(init) { return hooks[pos++] ??= { current: init }; },
+    useEffect(fn) { effects.push(fn); },
+  };
+  let Board;
+  mod.factory(() => react).apply({
+    locale: { current: 'zh-CN' },
+    slots: { inject(_s, fn) { fn(); }, register(_m, c) { Board = c; } },
+  });
+  const render = () => {
+    pos = 0;
+    const nodes = [];
+    const visit = (node) => {
+      if (node && typeof node === 'object') {
+        nodes.push(node);
+        if (Array.isArray(node.children)) node.children.forEach(visit);
+      }
+    };
+    visit(Board());
+    return nodes;
+  };
+  render();
+  const cleanups = effects.map((fn) => fn()).filter(Boolean);
+  await tick();
+  const nodes = render();
+  const effortSelect = nodes.find((n) => n.type === 'select' && n.props['aria-label'] === 'OpenCode 思考档位');
+  assert.ok(effortSelect);
+  assert.equal(effortSelect.props.disabled, true);
+  assert.ok(effortSelect.children.some((opt) => opt && opt.children && opt.children.includes('由 ACP 托管')));
+  const ctxBadge = nodes.find((n) => n.type === 'span' && typeof n.props.className === 'string' && n.props.className.includes('sb-context-badge'));
+  assert.ok(ctxBadge);
+  assert.ok(ctxBadge.children.includes('上下文未知'));
+  const regionBadge = nodes.find((n) => n.type === 'span' && typeof n.props.className === 'string' && n.props.className.includes('sb-region-badge'));
+  assert.ok(regionBadge);
+  assert.ok(regionBadge.children.includes('地区未知'));
+  const dataBadge = nodes.find((n) => n.type === 'span' && typeof n.props.className === 'string' && n.props.className.includes('sb-data-badge'));
+  assert.ok(dataBadge);
+  assert.ok(dataBadge.children.includes('数据政策未知'));
+  cleanups.forEach((fn) => fn());
+});
+
+test('opencode region & data policy helpers: zh/en labels, tones, source tooltips, and unknown fallbacks', () => {
+  const h = loadClientModule().factory(createFakeReact().fakeRequire).__test;
+  const zh = h.createTranslator({ getLocale: () => 'zh-CN' });
+  const en = h.createTranslator({ getLocale: () => 'en-US' });
+
+  // Direct + US/EU hosting: badge reflects reachability only; hosting moves to title
+  const rDirectUsEuZh = h.getOpencodeRegionMeta({
+    region: 'direct',
+    hosting: 'us-eu',
+    regionNote: 'Mainland direct OK (2026-12-21)',
+    metaSource: 'https://opencode.ai/docs/console/models/',
+    metaUpdatedAt: '2026-12-21',
+  }, zh);
+  assert.equal(rDirectUsEuZh.text, '大陆直连');
+  assert.equal(rDirectUsEuZh.tone, 'ok');
+  assert.match(rDirectUsEuZh.title, /美国与欧盟/);
+  assert.match(rDirectUsEuZh.title, /Mainland direct OK/);
+  assert.match(rDirectUsEuZh.title, /来源：https:\/\/opencode\.ai\/docs\/console\/models\//);
+  assert.match(rDirectUsEuZh.title, /核对日期：2026-12-21/);
+
+  const rDirectUsEuEn = h.getOpencodeRegionMeta({
+    region: 'direct',
+    hosting: 'us-eu',
+    regionNote: 'Mainland direct OK (2026-12-21)',
+  }, en);
+  assert.equal(rDirectUsEuEn.text, 'Direct');
+  assert.equal(rDirectUsEuEn.tone, 'ok');
+  assert.match(rDirectUsEuEn.title, /US and EU/);
+
+  // Deduplicate hosting sentence when regionNote already mentions "Hosted in US/EU"
+  const rDirectDedupEn = h.getOpencodeRegionMeta({
+    region: 'direct',
+    hosting: 'us-eu',
+    regionNote: 'Hosted in US/EU (official docs). Mainland China direct CLI OK.',
+  }, en);
+  assert.equal(rDirectDedupEn.text, 'Direct');
+  assert.match(rDirectDedupEn.title, /Hosted in US\/EU/);
+  assert.doesNotMatch(rDirectDedupEn.title, /Official docs: models are hosted in the US and EU\./);
+
+  // Direct without confirmed hosting
+  const rDirectNoHostEn = h.getOpencodeRegionMeta({ region: 'direct' }, en);
+  assert.equal(rDirectNoHostEn.text, 'Direct');
+  assert.equal(rDirectNoHostEn.tone, 'ok');
+
+  // Overseas proxy required
+  const rOverseasZh = h.getOpencodeRegionMeta({ region: 'overseas', regionNote: 'Proxy required' }, zh);
+  assert.equal(rOverseasZh.text, '需海外网络');
+  assert.equal(rOverseasZh.tone, 'warn');
+  assert.equal(h.getOpencodeRegionMeta({ region: 'overseas' }, en).text, 'Proxy needed');
+
+  // Restricted
+  const rRestrictedZh = h.getOpencodeRegionMeta({ region: 'restricted' }, zh);
+  assert.equal(rRestrictedZh.text, '地区受限');
+  assert.equal(rRestrictedZh.tone, 'err');
+  assert.equal(h.getOpencodeRegionMeta({ region: 'restricted' }, en).text, 'Region-limited');
+
+  // Unknown
+  const rUnknownZh = h.getOpencodeRegionMeta({}, zh);
+  assert.equal(rUnknownZh.text, '地区未知');
+  assert.equal(rUnknownZh.tone, 'idle');
+  assert.match(rUnknownZh.title, /opencode\.ai\/docs\/console\/models\//);
+  assert.equal(h.getOpencodeRegionMeta({ region: 'unexpected' }, en).text, 'Region unknown');
+
+  // Data policy variants
+  assert.deepEqual(
+    { text: h.getOpencodeDataPolicyMeta({ dataPolicy: 'no-train-zdr' }, zh).text, tone: h.getOpencodeDataPolicyMeta({ dataPolicy: 'no-train-zdr' }, zh).tone },
+    { text: '不训练 · 零保留', tone: 'ok' },
+  );
+  assert.equal(h.getOpencodeDataPolicyMeta({ dataPolicy: 'no-train-zdr' }, en).text, 'No train · ZDR');
+  assert.equal(h.getOpencodeDataPolicyMeta({ dataPolicy: 'no-train-retained' }, zh).text, '不训练 · 有保留');
+  assert.equal(h.getOpencodeDataPolicyMeta({ dataPolicy: 'no-train-retained' }, zh).tone, 'idle');
+  assert.equal(h.getOpencodeDataPolicyMeta({ dataPolicy: 'no-train-retained' }, en).text, 'No train · Retained');
+  assert.equal(h.getOpencodeDataPolicyMeta({ dataPolicy: 'feedback' }, zh).text, '收集反馈');
+  assert.equal(h.getOpencodeDataPolicyMeta({ dataPolicy: 'feedback' }, zh).tone, 'warn');
+  assert.equal(h.getOpencodeDataPolicyMeta({ dataPolicy: 'feedback' }, en).text, 'Feedback collected');
+  assert.equal(h.getOpencodeDataPolicyMeta({ dataPolicy: 'may-train' }, zh).text, '可能用于训练');
+  assert.equal(h.getOpencodeDataPolicyMeta({ dataPolicy: 'may-train' }, zh).tone, 'warn');
+  assert.equal(h.getOpencodeDataPolicyMeta({ dataPolicy: 'may-train' }, en).text, 'May train');
+  const dUnknownEn = h.getOpencodeDataPolicyMeta({ dataPolicy: 'unknown', metaSource: 'https://opencode.ai/docs/console/models/' }, en);
+  assert.equal(dUnknownEn.text, 'Data policy unknown');
+  assert.equal(dUnknownEn.tone, 'idle');
+  assert.match(dUnknownEn.title, /Source: https:\/\/opencode\.ai\/docs\/console\/models\//);
+  assert.equal(h.getOpencodeDataPolicyMeta({}, zh).text, '数据政策未知');
+});
+
+test('rendered UI: opencode row displays region and data policy badges with hover source details', async () => {
+  const mod = loadClientModule({
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    async fetch() {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          ok: true,
+          prefs: {
+            agy: { model: 'a1', effort: 'high' },
+            codex: { model: 'c1', effort: 'high' },
+            wb: { model: 'w1', effort: 'low' },
+            opencode: { model: 'opencode/m-proxy', effort: 'default' },
+          },
+          options: {
+            providers: {
+              agy: { label: 'agy', models: [{ id: 'a1', label: 'A1' }], efforts: ['high'], defaultPrefs: { model: 'a1', effort: 'high' } },
+              codex: { label: 'codex', models: [{ id: 'c1', label: 'C1' }], efforts: ['high'], defaultPrefs: { model: 'c1', effort: 'high' } },
+              wb: { label: 'wb', models: [{ id: 'w1', label: 'W1' }], efforts: ['low'], defaultPrefs: { model: 'w1', effort: 'low' } },
+              opencode: {
+                label: 'OpenCode',
+                models: [
+                  {
+                    id: 'opencode/m-proxy',
+                    label: 'Proxy Model',
+                    region: 'overseas',
+                    hosting: 'us-eu',
+                    regionNote: 'Requires proxy',
+                    dataPolicy: 'no-train-retained',
+                    dataNote: 'Retained 30 days',
+                    metaSource: 'https://opencode.ai/docs/console/models/',
+                    metaUpdatedAt: '2026-12-21',
+                  },
+                ],
+                efforts: ['default'],
+                defaultPrefs: { model: 'opencode/m-proxy', effort: 'default' },
+              },
+            },
+          },
+          quota: { updatedAt: null, items: [] },
+        }),
+      };
+    },
+  });
+  const hooks = [], effects = [];
+  let pos;
+  const react = {
+    ...createFakeReact().fakeRequire('react'),
+    createElement: (type, props, ...children) => ({ type, props, children: children.flat(Infinity) }),
+    useState(init) {
+      const i = pos++;
+      if (!(i in hooks)) hooks[i] = typeof init === 'function' ? init() : init;
+      return [hooks[i], (next) => { hooks[i] = typeof next === 'function' ? next(hooks[i]) : next; }];
+    },
+    useRef(init) { return hooks[pos++] ??= { current: init }; },
+    useEffect(fn) { effects.push(fn); },
+  };
+  let Board;
+  mod.factory(() => react).apply({
+    locale: { current: 'zh-CN' },
+    slots: { inject(_s, fn) { fn(); }, register(_m, c) { Board = c; } },
+  });
+  const render = () => {
+    pos = 0;
+    const nodes = [];
+    const visit = (node) => {
+      if (node && typeof node === 'object') {
+        nodes.push(node);
+        if (Array.isArray(node.children)) node.children.forEach(visit);
+      }
+    };
+    visit(Board());
+    return nodes;
+  };
+  render();
+  const cleanups = effects.map((fn) => fn()).filter(Boolean);
+  await tick();
+  const nodes = render();
+
+  const regionBadge = nodes.find((n) => n.type === 'span' && typeof n.props.className === 'string' && n.props.className.includes('sb-region-badge'));
+  const dataBadge = nodes.find((n) => n.type === 'span' && typeof n.props.className === 'string' && n.props.className.includes('sb-data-badge'));
+  assert.ok(regionBadge, 'expected region badge');
+  assert.ok(dataBadge, 'expected data policy badge');
+  assert.ok(regionBadge.children.includes('需海外网络'));
+  assert.match(regionBadge.props.className, /sb-badge-warn/);
+  assert.match(regionBadge.props.title, /Requires proxy/);
+  assert.match(regionBadge.props.title, /来源：https:\/\/opencode\.ai\/docs\/console\/models\//);
+  assert.ok(dataBadge.children.includes('不训练 · 有保留'));
+  assert.match(dataBadge.props.title, /Retained 30 days/);
+  assert.match(dataBadge.props.title, /核对日期：2026-12-21/);
+
+  // Only opencode row renders region/data badges (1 each across all 4 rows)
+  assert.equal(nodes.filter((n) => n.type === 'span' && typeof n.props.className === 'string' && n.props.className.includes('sb-region-badge')).length, 1);
+  assert.equal(nodes.filter((n) => n.type === 'span' && typeof n.props.className === 'string' && n.props.className.includes('sb-data-badge')).length, 1);
+  cleanups.forEach((fn) => fn());
+});
+
+test('opencode disk align: validates settings model, normalizes effort on adopt, and hot-syncs model to dsh-opencode-acp', async () => {
+  const calls = [];
+  let response = { ok: true, status: 200 };
+  let failNetwork = false;
+  const mod = loadClientModule({
+    fetch: async (url, init) => {
+      calls.push({ url, init });
+      if (failNetwork) throw new Error('network down');
+      return response;
+    },
+  });
+  const h = mod.factory(createFakeReact().fakeRequire).__test;
+
+  const options = {
+    providers: {
+      agy: { label: 'agy', models: [{ id: 'gemini-4-neon', efforts: ['high'], defaultEffort: 'high' }], defaultPrefs: { model: 'gemini-4-neon', effort: 'high' } },
+      codex: { label: 'codex', models: [{ id: 'gpt-6.3-astra', efforts: ['low', 'high'], defaultEffort: 'high' }], defaultPrefs: { model: 'gpt-6.3-astra', effort: 'high' } },
+      wb: { label: 'wb', models: [{ id: 'hy4flash', efforts: ['high'], defaultEffort: 'high' }], defaultPrefs: { model: 'hy4flash', effort: 'high' } },
+      opencode: {
+        label: 'opencode',
+        models: [
+          { id: 'opencode/free-only', efforts: ['default'], defaultEffort: 'default' },
+          { id: 'opencode/effort-model', efforts: ['low', 'high'], defaultEffort: 'high' },
+        ],
+        defaultPrefs: { model: 'opencode/free-only', effort: 'default' },
+      },
+    },
+  };
+  const rawPrefs = {
+    agy: { model: 'gemini-4-neon', effort: 'high' },
+    codex: { model: 'gpt-6.3-astra', effort: 'high' },
+    wb: { model: 'hy4flash', effort: 'high' },
+    opencode: { model: 'opencode/effort-model', effort: 'high' },
+  };
+
+  assert.equal(h.isValidOpencodeDiskValue({ exists: true, model: 'opencode/free-only', error: null }, options), true);
+  assert.equal(h.isValidOpencodeDiskValue({ exists: true, model: 'opencode/unknown', error: null }, options), false);
+  assert.equal(h.isValidOpencodeDiskValue({ exists: true, model: 'opencode/free-only', error: 'bad json' }, options), false);
+  assert.equal(h.isValidOpencodeDiskValue({ exists: false, model: null, error: null }, options), false);
+
+  // Adopting a disk model that no longer supports the old effort must reduce
+  // effort to a legal value for the new model (here: default).
+  const aligned = h.resolveEffectiveServerSaved(rawPrefs, null, options, { exists: true, model: 'opencode/free-only', error: null });
+  assert.equal(aligned.opencode.model, 'opencode/free-only');
+  assert.equal(aligned.opencode.effort, 'default');
+  // A valid effort for the adopted model is preserved.
+  const kept = h.resolveEffectiveServerSaved(rawPrefs, null, options, { exists: true, model: 'opencode/effort-model', error: null });
+  assert.equal(kept.opencode.model, 'opencode/effort-model');
+  assert.equal(kept.opencode.effort, 'high');
+
+  assert.equal(await h.syncOpencodeHotSettings('opencode/free-only'), true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/.dsh-opencode-acp/settings');
+  assert.equal(calls[0].init.method, 'POST');
+  assert.equal(calls[0].init.credentials, 'same-origin');
+  assert.equal(calls[0].init.headers['Content-Type'], 'application/json');
+  assert.deepEqual(JSON.parse(calls[0].init.body), { model: 'opencode/free-only' });
+
+  response = { ok: false, status: 404 };
+  assert.equal(await h.syncOpencodeHotSettings('opencode/free-only'), true, '404 (plugin absent) is ignored');
+  response = { ok: false, status: 401 };
+  assert.equal(await h.syncOpencodeHotSettings('opencode/free-only'), false, '401 must surface the disk-only hint');
+  failNetwork = true;
+  assert.equal(await h.syncOpencodeHotSettings('opencode/free-only'), false, 'network failure must surface the disk-only hint');
 });

@@ -110,6 +110,7 @@ test('4) store.load with live catalog migrates stored wb hy4flash/max or low to 
     agy: { model: 'gemini-4-neon', effort: 'xhigh' },
     codex: { model: 'gpt-6.2-sol', effort: 'medium' },
     wb: { model: 'hy4flash', effort: 'high' },
+    opencode: { model: 'opencode/subq-savant-1.4-free', effort: 'default' },
   });
   assert.deepEqual(store.get(), loaded);
   const onDisk = JSON.parse(fs.readFileSync(store.filePath, 'utf8'));
@@ -191,6 +192,7 @@ test('5) real-shape user fixture (agy=gemini-4-hydrogen/high, codex=gpt-6.3-astr
     agy: { model: 'gemini-4-hydrogen', effort: 'high' },
     codex: { model: 'gpt-6.3-astra', effort: 'high' },
     wb: { model: 'hy4flash', effort: 'high' },
+    opencode: { model: 'opencode/subq-savant-1.4-free', effort: 'default' },
   });
   assert.deepEqual(JSON.parse(fs.readFileSync(prefsPath, 'utf8')), state.prefs);
   assert.match(board.promptText(), /model="hy4flash" and reasoning_effort="high"/);

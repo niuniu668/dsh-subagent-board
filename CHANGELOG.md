@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.3.0 (2026-12-22) — OpenCode delegation moved to `dsh-opencode-acp`
+
+### Changes
+- **OpenCode subagent backend**: adapted the board to `dsh-opencode-acp@0.3.5` (`subagent_opencode`, one-shot, final assistant text only) after removing `@malipetek/dsh-external-agents` (`external_agents` / `acp-opencode`).
+- Added `lib/opencode-settings.js`: safe read/atomic update of `~/.dsh/opencode-acp/settings.json` (`model` only; preserves `command`/`args`/`env`/`permission`/`cwdMode`/`cwdFixed`/`graceMs` and unknown fields; backup, retry, expected-model conflict checks, no silent overwrite on corrupt JSON).
+- `GET /state` now returns an `opencode` view aligned with `settings.json`; `POST /prefs` validates drift and writes Codex `config.toml` / OpenCode `settings.json` / `prefs.json` as a compensated transaction with explicit conflict and rollback error codes (`OPENCODE_SETTINGS_CONFLICT`, `OPENCODE_SETTINGS_UNREADABLE`, `OPENCODE_SETTINGS_ROLLBACK_FAILED`, etc.).
+- The browser mirrors an OpenCode `model` change to the running `dsh-opencode-acp` via same-origin `POST /.dsh-opencode-acp/settings` (the plugin caches settings in memory), with a non-blocking restart hint on failure; `404` (plugin absent) is ignored.
+- `buildPreferencePrompt` now tells the model to call `subagent_opencode` with `description`/`prompt` only — never the removed `external_agents`, `acp-opencode`, or nonexistent model/effort args. Effort remains read-only “Managed by ACP”; UI copy and region/data-policy context titles updated.
+- OpenCode model discovery now launches the CLI through `settings.json`'s `command`/`env` and uses `opencode models opencode --verbose` for live `contextWindow`/`defaultMaxTokens` (static `OPENCODE_MODEL_META` context fallback for all 10 curated models); legacy `llm.resolveModelInfo` enrichment only runs while an `acp-opencode`/`opencode` provider is actually registered. Windows `.exe` is spawned directly; `.cmd`/`.bat` keeps the `cmd.exe` path.
+- The `command`/`env` are re-read before every probe (a change in the OpenCode delegation settings page applies on the next refresh without reloading the board), and Windows environment merging is case-insensitive so a `http_proxy` override no longer leaves a shadowing `HTTP_PROXY` behind.
+- README / docs/DESIGN updated; new `test/opencode-settings.test.mjs`, expanded `test/opencode-cli.test.mjs` and `test/opencode-board.test.mjs`; existing `test/client.test.mjs` expectations updated.
+
+### Verification
+- `node --check index.js client.js lib/*.js` passed.
+- `node --test test/*.test.mjs`: **166/166 passing** (was 140).
+- `git diff --check` passed; an end-to-end smoke test of `dsh-opencode-acp@0.3.5` on DSH 0.3.0-rc.4 with opencode 1.19.6 completed (`status: completed`, final answer only, tokens 7831 in / 4 out).
+
 ## v0.2.0 (2026-12-19)
 
 Incremental public release of `@local/dsh-subagent-board` on top of v0.1.0. Installation remains GitHub/local-directory based; no npm package is published in this release.

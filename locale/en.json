@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Subagent board",
-    "description": "Adds a Subagents page to conversations alongside Chat, Trajectory and Memory. It shows OpenCode Go, agy, Codex and WorkBuddy quota, and lets you switch the model and reasoning effort for agy, Codex and WorkBuddy subagents. Preferences are saved locally; choosing a Codex setting updates the global ~/.codex/config.toml after making a timestamped backup."
+    "description": "Adds a Subagents page to conversations alongside Chat, Trajectory and Memory. It shows OpenCode Go, agy, Codex and WorkBuddy quota, and lets you switch the model for agy, Codex, WorkBuddy and OpenCode subagents (OpenCode effort is read-only). Preferences are saved locally; Codex changes update ~/.codex/config.toml with a timestamped backup, and OpenCode changes atomically update ~/.dsh/opencode-acp/settings.json."
   },
   "title": "Subagent board",
   "subtitle": "Subagent models and quota",

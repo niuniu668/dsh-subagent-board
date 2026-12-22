@@ -287,6 +287,7 @@ test('4) real-shape prefs (hy4flash/max) migrates to high on state load, updates
       agy: { model: 'gemini-4-hydrogen', effort: 'high' },
       codex: { model: 'gpt-6.3-astra', effort: 'high' },
       wb: { model: 'hy4flash', effort: 'high' },
+      opencode: { model: 'opencode/subq-savant-1.4-free', effort: 'default' },
     });
 
     // Disk persisted migrated value and preserved agy/codex
@@ -739,6 +740,7 @@ test('10) selected wb model removed from allowed set migrates on reconcile and s
       agy: { model: 'gemini-4-neon', effort: 'xhigh' },
       codex: { model: 'gpt-6.3-astra', effort: 'high' },
       wb: { model: 'hy4flash', effort: 'high' },
+      opencode: { model: 'opencode/subq-savant-1.4-free', effort: 'default' },
     });
     assert.deepEqual(JSON.parse(fs.readFileSync(prefsPathA, 'utf8')), afterRemove.json.prefs);
     const prompt = ctxA.promptSection.text();
@@ -794,6 +796,7 @@ test('10) selected wb model removed from allowed set migrates on reconcile and s
     agy: { model: 'gemini-4-neon', effort: 'xhigh' },
     codex: { model: 'gpt-6.2-sol', effort: 'medium' },
     wb: { model: 'deepseek-v4.1-flash', effort: 'high' },
+    opencode: { model: 'opencode/subq-savant-1.4-free', effort: 'default' },
   });
   assert.deepEqual(JSON.parse(fs.readFileSync(prefsPathB, 'utf8')), stateB.prefs);
   assert.doesNotMatch(boardB.promptText(), /fast-model/);

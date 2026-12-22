@@ -158,7 +158,7 @@ test('createBoard seeds first-run Codex prefs from config.toml and reports quota
     assert.equal(state.prefs.codex.model, 'gpt-6.2-sol');
     assert.equal(state.prefs.codex.effort, 'medium');
     assert.equal(state.prefs.agy.model, 'gemini-4-hydrogen');
-    assert.deepEqual(Object.keys(state.options.providers), ['agy', 'codex', 'wb']);
+  assert.deepEqual(Object.keys(state.options.providers), ['agy', 'codex', 'wb', 'opencode']);
     assert.equal(state.quota.items.length, 4);
     assert.equal(state.codex.model, 'gpt-6.2-sol');
     assert.equal(existsSync(join(home, '.dsh', 'subagent-board', 'prefs.json')), true);
