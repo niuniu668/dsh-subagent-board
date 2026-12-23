@@ -802,3 +802,82 @@ test('10) selected wb model removed from allowed set migrates on reconcile and s
   assert.doesNotMatch(boardB.promptText(), /fast-model/);
   assert.match(boardB.promptText(), /model="deepseek-v4\.1-flash" and reasoning_effort="high"/);
 });
+
+test('11) catalogSource/catalogUpdatedAt/catalogStale reflect wb live vs last-good and codex fallback merge vs static', async (t) => {
+  let clock = Date.parse('2026-12-23T08:10:00.000Z');
+  let failWb = false;
+  let includeCodex = true;
+
+  const fakeLlm = {
+    listProviders() {
+      return includeCodex
+        ? [{ id: 'workbuddy' }, { id: 'codex' }]
+        : [{ id: 'workbuddy' }];
+    },
+    async listModels(provider) {
+      if (provider === 'workbuddy') {
+        if (failWb) throw new Error('wb down');
+        return [{ id: 'hy4flash', name: 'Hy4 Flash', reasoning: { supportedEfforts: ['high'], defaultEffort: 'high' } }];
+      }
+      if (provider === 'codex') {
+        return [{ id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra' }];
+      }
+      return [];
+    },
+  };
+
+  const board = createBoard({
+    homeDir: tempHome(t),
+    quotaService: quotaStub,
+    now: () => clock,
+    llm: fakeLlm,
+    allowedWorkbuddyModels: ['hy4flash'],
+  });
+
+  // wb is replaceModels:true -> live; codex is replaceModels:false -> fallback merge + stale:true
+  const s1 = await board.getState();
+  assert.equal(s1.options.providers.wb.catalogSource, 'live');
+  assert.equal(s1.options.providers.wb.catalogUpdatedAt, new Date(clock).toISOString());
+  assert.equal(s1.options.providers.wb.catalogStale, false);
+
+  assert.equal(s1.options.providers.codex.catalogSource, 'fallback');
+  assert.equal(s1.options.providers.codex.catalogUpdatedAt, new Date(clock).toISOString());
+  assert.equal(s1.options.providers.codex.catalogStale, true);
+
+  assert.equal(s1.options.providers.agy.catalogSource, 'static');
+  assert.equal(s1.options.providers.agy.catalogUpdatedAt, null);
+  assert.equal(s1.options.providers.agy.catalogStale, true);
+
+  // When both wb and codex stop returning live data -> last-good keeping prior timestamps
+  clock += 60_000;
+  failWb = true;
+  includeCodex = false;
+  const s2 = await board.getState();
+  assert.equal(s2.options.providers.wb.catalogSource, 'last-good');
+  assert.equal(s2.options.providers.wb.catalogUpdatedAt, s1.options.providers.wb.catalogUpdatedAt);
+  assert.equal(s2.options.providers.wb.catalogStale, true);
+
+  assert.equal(s2.options.providers.codex.catalogSource, 'last-good');
+  assert.equal(s2.options.providers.codex.catalogUpdatedAt, s1.options.providers.codex.catalogUpdatedAt);
+  assert.equal(s2.options.providers.codex.catalogStale, true);
+
+  // When codex is never registered on llm -> static + null updatedAt + stale:true
+  const boardNoCodex = createBoard({
+    homeDir: tempHome(t),
+    quotaService: quotaStub,
+    now: () => clock,
+    llm: {
+      listProviders: () => [{ id: 'workbuddy' }],
+      listModels: async (p) => (p === 'workbuddy'
+        ? [{ id: 'hy4flash', name: 'Hy4 Flash', reasoning: { supportedEfforts: ['high'] } }]
+        : []),
+    },
+    allowedWorkbuddyModels: ['hy4flash'],
+  });
+  const s3 = await boardNoCodex.getState();
+  assert.equal(s3.options.providers.codex.catalogSource, 'static');
+  assert.equal(s3.options.providers.codex.catalogUpdatedAt, null);
+  assert.equal(s3.options.providers.codex.catalogStale, true);
+  assert.equal(s3.options.providers.wb.catalogSource, 'live');
+  assert.equal(s3.options.providers.wb.catalogStale, false);
+});

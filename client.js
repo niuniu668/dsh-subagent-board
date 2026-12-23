@@ -18,6 +18,8 @@ window.__ModuleLoader__.load({
     const SLOT_ID = 'subagent-board';
     const SLOT_ORDER = 30;
     const AUTO_REFRESH_MS = 90000;
+    const WB_MODELS_AUTO_REFRESH_MS = 15 * 60 * 1000;
+    const WB_MODELS_REFRESH_TIMEOUT_MS = 60000;
     const AGY_POLL_MS = 1750;
     const AGY_SYNC_TIMEOUT_MS = 33000;
     const PROVIDER_ORDER = ['agy', 'codex', 'wb', 'opencode'];
@@ -27,6 +29,8 @@ window.__ModuleLoader__.load({
       state: '/plugins/subagent-board/state',
       prefs: '/plugins/subagent-board/prefs',
       refresh: '/plugins/subagent-board/refresh',
+      modelsRefresh: '/plugins/subagent-board/models/refresh',
+      modelsAuthorize: '/plugins/subagent-board/models/authorize',
       agySync: '/plugins/agy-link/pool/refresh-quota',
     };
 
@@ -83,6 +87,14 @@ window.__ModuleLoader__.load({
         'note.agy': '通过系统提示词注入 agy_ask 默认参数（当前对话覆盖除外）。',
         'note.codex': '全局生效，保存变更前自动备份 ~/.codex/config.toml。',
         'note.wb': '通过系统提示词注入 WorkBuddy 子代理默认参数。',
+        'wb.models.update': '更新模型',
+        'wb.models.updating': '更新中…',
+        'wb.models.updated': '已更新 · {time}',
+        'wb.models.updatedAuthorized': '已更新 · 授权 {count} 个新模型 · {time}',
+        'wb.models.updatedNoNew': '已更新 · 无新模型',
+        'wb.models.error': '更新失败：{message}',
+        'wb.models.timeout': '请求超时',
+        'wb.models.updateTitle': '重新发现 WorkBuddy 上游模型目录，并把上游新增模型加入子代理白名单（可能包含高价模型）；必要时会调用上游同源刷新接口。自动刷新不会修改白名单。',
         'note.opencode': '模型写入 ~/.dsh/opencode-acp/settings.json 并同步到运行中的 dsh-opencode-acp；系统提示词指导使用 subagent_opencode（无 model/effort 参数）。档位由 OpenCode ACP 会话托管；上下文、地区与数据政策为只读参考。',
         'quota.title': '各平台额度',
         'agy.asOf': '数据截至 {time}',
@@ -129,6 +141,23 @@ window.__ModuleLoader__.load({
         'provider.agy': 'agy',
         'provider.codex': 'Codex',
         'provider.workbuddy': 'WorkBuddy',
+        'catalog.live': '实时',
+        'catalog.liveAt': '实时 · {time}',
+        'catalog.cache': '缓存',
+        'catalog.cacheAt': '缓存 · {time}',
+        'catalog.lastGood': '上次结果',
+        'catalog.lastGoodAt': '上次结果 · {time}',
+        'catalog.static': '静态目录',
+        'catalog.fallback': '降级合并',
+        'catalog.fallbackAt': '降级合并 · {time}',
+        'catalog.title.live': '本次请求直接从 DSH llm 或 CLI 查询的模型目录（不含额度数据时间）。',
+        'catalog.title.cache': 'TTL 缓存内的模型目录，到期后自动刷新（不含额度数据时间）。',
+        'catalog.title.lastGood': '本次查询失败，当前沿用上次成功的模型目录。',
+        'catalog.title.static': '当前使用内置静态兜底模型目录，不会随上游自动增删。',
+        'catalog.title.fallback': '静态目录与实时信息合并（可能不会自动移除已下线模型）。',
+        'catalog.sampledAt': '目录采样时间：{time}',
+        'catalog.error': '最近错误：{message}',
+        'catalog.staleHint': '目录数据可能已过期或缺少采样时间。',
       },
       en: {
         'board.title': 'Subagent board',
@@ -182,6 +211,14 @@ window.__ModuleLoader__.load({
         'note.agy': 'Injected into system prompt for agy_ask unless overridden.',
         'note.codex': 'Applies globally; auto-backs up ~/.codex/config.toml.',
         'note.wb': 'Injected into system prompt for WorkBuddy subagent calls.',
+        'wb.models.update': 'Update models',
+        'wb.models.updating': 'Updating…',
+        'wb.models.updated': 'Updated · {time}',
+        'wb.models.updatedAuthorized': 'Updated · authorized {count} new model(s) · {time}',
+        'wb.models.updatedNoNew': 'Updated · no new models',
+        'wb.models.error': 'Update failed: {message}',
+        'wb.models.timeout': 'Request timed out',
+        'wb.models.updateTitle': 'Re-discover the WorkBuddy upstream model catalog and add newly discovered models to the subagent allowlist (may include expensive models); calls the upstream same-origin refresh route when required. Automatic refresh never changes the allowlist.',
         'note.opencode': 'Model is written to ~/.dsh/opencode-acp/settings.json and synced to the running dsh-opencode-acp; system prompt guides subagent_opencode (no model/effort parameters). Effort is managed by the OpenCode ACP session; context, region, and data policy are read-only reference.',
         'quota.title': 'Provider Quotas',
         'agy.asOf': 'Data as of {time}',
@@ -228,6 +265,23 @@ window.__ModuleLoader__.load({
         'provider.agy': 'agy',
         'provider.codex': 'Codex',
         'provider.workbuddy': 'WorkBuddy',
+        'catalog.live': 'Live',
+        'catalog.liveAt': 'Live · {time}',
+        'catalog.cache': 'Cached',
+        'catalog.cacheAt': 'Cached · {time}',
+        'catalog.lastGood': 'Last good',
+        'catalog.lastGoodAt': 'Last good · {time}',
+        'catalog.static': 'Static',
+        'catalog.fallback': 'Fallback',
+        'catalog.fallbackAt': 'Fallback · {time}',
+        'catalog.title.live': 'Model catalog queried live from DSH llm or CLI for this request (separate from quota timestamps).',
+        'catalog.title.cache': 'Model catalog served from TTL cache; refreshes automatically when expired (separate from quota timestamps).',
+        'catalog.title.lastGood': 'Latest query failed; keeping the last successful model catalog.',
+        'catalog.title.static': 'Using the built-in static fallback model catalog; does not auto-update from upstream.',
+        'catalog.title.fallback': 'Static catalog merged with live info (removed upstream models may remain listed).',
+        'catalog.sampledAt': 'Catalog sampled at: {time}',
+        'catalog.error': 'Last error: {message}',
+        'catalog.staleHint': 'Catalog sample may be stale or missing a timestamp.',
       },
     };
 
@@ -516,9 +570,11 @@ window.__ModuleLoader__.load({
 
 .sb-pref-label {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   min-width: 78px;
+  max-width: 100%;
   font-weight: 600;
   font-size: 12px;
   color: var(--dsw-alias-label-primary);
@@ -557,6 +613,16 @@ window.__ModuleLoader__.load({
 .sb-select option {
   background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-primary);
+}
+
+.sb-wb-models {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+  font-size: 11px;
+  overflow-wrap: anywhere;
 }
 
 .sb-pref-note {
@@ -640,6 +706,14 @@ window.__ModuleLoader__.load({
 }
 
 .sb-meta-badge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sb-catalog-badge {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -948,6 +1022,23 @@ window.__ModuleLoader__.load({
       return year + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + hhmm;
     }
 
+    // Automatic wb catalog refresh is throttled: only when the catalog is
+    // stale, the page is visible, nothing is already in flight, and the
+    // throttle window has elapsed.
+    function shouldAutoRefreshWbModels(options) {
+      const opts = options || {};
+      if (opts.catalogStale !== true) return false;
+      if (opts.visible === false) return false;
+      if (opts.inFlight === true) return false;
+      const interval = Number.isFinite(opts.intervalMs) && opts.intervalMs > 0
+        ? opts.intervalMs
+        : WB_MODELS_AUTO_REFRESH_MS;
+      const now = Number.isFinite(opts.now) ? opts.now : Date.now();
+      const last = Number.isFinite(opts.lastAutoAt) ? opts.lastAutoAt : 0;
+      if (last <= 0) return true;
+      return now - last >= interval;
+    }
+
     function agySourceText(sample, tr, now = Date.now()) {
       const time = formatTimeShort(sample.dataUpdatedAt, new Date(now));
       const label = time ? tr('agy.asOf', { time }) : tr('agy.unknown');
@@ -991,6 +1082,57 @@ window.__ModuleLoader__.load({
       const d = new Date(isoOrMs);
       if (Number.isNaN(d.getTime())) return '';
       return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+    }
+
+    const CATALOG_SOURCES = new Set(['live', 'cache', 'last-good', 'static', 'fallback']);
+
+    function catalogSourceMeta(prov, tr, now = Date.now()) {
+      if (!prov || typeof prov !== 'object' || typeof prov.catalogSource !== 'string') return null;
+      const source = prov.catalogSource;
+      if (!CATALOG_SOURCES.has(source)) return null;
+      const time = formatTimeShort(prov.catalogUpdatedAt, new Date(now));
+      const stale = Boolean(prov.catalogStale)
+        || source === 'last-good'
+        || source === 'static'
+        || source === 'fallback'
+        || ((source === 'live' || source === 'cache') && !time);
+
+      let label;
+      let titleKey;
+      if (source === 'live') {
+        label = time ? tr('catalog.liveAt', { time }) : tr('catalog.live');
+        titleKey = 'catalog.title.live';
+      } else if (source === 'cache') {
+        label = time ? tr('catalog.cacheAt', { time }) : tr('catalog.cache');
+        titleKey = 'catalog.title.cache';
+      } else if (source === 'last-good') {
+        label = time ? tr('catalog.lastGoodAt', { time }) : tr('catalog.lastGood');
+        titleKey = 'catalog.title.lastGood';
+      } else if (source === 'fallback') {
+        label = time ? tr('catalog.fallbackAt', { time }) : tr('catalog.fallback');
+        titleKey = 'catalog.title.fallback';
+      } else {
+        label = tr('catalog.static');
+        titleKey = 'catalog.title.static';
+      }
+
+      const text = stale ? '! ' + label : label;
+      const tone = stale ? 'warn' : (source === 'live' ? 'ok' : 'idle');
+      const titleLines = [tr(titleKey)];
+      if (time) titleLines.push(tr('catalog.sampledAt', { time }));
+      if (stale && (source === 'live' || source === 'cache')) titleLines.push(tr('catalog.staleHint'));
+      if (typeof prov.catalogError === 'string' && prov.catalogError.trim()) {
+        titleLines.push(tr('catalog.error', { message: prov.catalogError.trim() }));
+      }
+
+      return {
+        source,
+        time,
+        stale,
+        tone,
+        text,
+        title: titleLines.join('\n'),
+      };
     }
 
     function formatTemplate(str, vars) {
@@ -1988,7 +2130,9 @@ window.__ModuleLoader__.load({
         const [prefsState, setPrefsState] = useState(createEmptyPrefsState);
         const [lastFetchedAt, setLastFetchedAt] = useState(null);
         const [agySync, setAgySync] = useState(null);
+        const [wbModelsRefresh, setWbModelsRefresh] = useState(null);
         const syncing = agySync?.status === 'syncing';
+        const wbModelsBusy = wbModelsRefresh?.status === 'loading';
 
         const savedPrefs = prefsState.savedPrefs;
         const draft = prefsState.draft;
@@ -2004,6 +2148,13 @@ window.__ModuleLoader__.load({
         const manualQuotaRef = useRef(null);
         const pollTimerRef = useRef(null);
         const requestSeqRef = useRef(0);
+        const wbModelsInFlightRef = useRef(false);
+        const wbModelsSilentRef = useRef(false);
+        const wbModelsRunSeqRef = useRef(0);
+        const wbModelsQueuedManualRef = useRef(false);
+        const wbModelsLastAutoRef = useRef(0);
+        const wbModelsControllerRef = useRef(null);
+        const wbModelsRefreshRef = useRef(null);
         stateDataRef.current = stateData;
         prefsStateRef.current = prefsState;
 
@@ -2136,6 +2287,181 @@ window.__ModuleLoader__.load({
           }
         }, [abortGetRequest, trackController, untrackController]);
 
+        // Manual / automatic WorkBuddy model-catalog refresh. The Host route
+        // resolves the latest wb provider view and may ask the browser to call
+        // the upstream same-origin refresh route first (it needs browser auth).
+        const refreshWbModels = useCallback(async ({ silent = false } = {}) => {
+          if (!mountedRef.current) return;
+          if (wbModelsInFlightRef.current) {
+            // Never drop a manual click made during a silent auto-refresh: queue
+            // one manual (authorizing) run after the current background run.
+            if (!silent && wbModelsSilentRef.current) {
+              wbModelsQueuedManualRef.current = true;
+              setWbModelsRefresh({ status: 'loading' });
+            }
+            return;
+          }
+          wbModelsInFlightRef.current = true;
+          wbModelsSilentRef.current = Boolean(silent);
+          const runSeq = ++wbModelsRunSeqRef.current;
+          if (!silent) setWbModelsRefresh({ status: 'loading' });
+          const controller = typeof AbortController === 'function' ? new AbortController() : null;
+          wbModelsControllerRef.current = controller;
+          trackController(controller);
+          let timer = null;
+          let timedOut = false;
+          if (controller && typeof setTimeout === 'function') {
+            timer = setTimeout(() => {
+              timedOut = true;
+              try {
+                controller.abort();
+              } catch {}
+            }, WB_MODELS_REFRESH_TIMEOUT_MS);
+          }
+          try {
+            const payload = await fetchJson(ENDPOINTS.modelsRefresh, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+              body: JSON.stringify({ provider: 'wb' }),
+              ...(controller ? { signal: controller.signal } : {}),
+            });
+            if (!mountedRef.current) return;
+            const provider =
+              payload && payload.provider && typeof payload.provider === 'object' ? payload.provider : null;
+            const upstream =
+              payload && payload.upstream && typeof payload.upstream === 'object' ? payload.upstream : null;
+            let usedBrowserRoute = false;
+            if (upstream && typeof upstream.browserRoute === 'string' && upstream.browserRoute) {
+              usedBrowserRoute = true;
+              const method =
+                typeof upstream.browserMethod === 'string' && upstream.browserMethod
+                  ? upstream.browserMethod.toUpperCase()
+                  : 'POST';
+              const init = {
+                method,
+                headers: { Accept: 'application/json' },
+                ...(controller ? { signal: controller.signal } : {}),
+              };
+              if (method !== 'GET' && method !== 'HEAD') {
+                init.headers['Content-Type'] = 'application/json';
+                init.body = JSON.stringify(
+                  upstream.browserBody && typeof upstream.browserBody === 'object' ? upstream.browserBody : {}
+                );
+              }
+              await fetchJson(upstream.browserRoute, init);
+              if (!mountedRef.current) return;
+            }
+
+            // Automatic runs ONLY refresh the catalog view; they must never
+            // modify the subagent model allowlist.
+            if (silent) {
+              if (usedBrowserRoute) {
+                await loadState({ silent: true });
+              } else {
+                const baseOptions = stateDataRef.current && stateDataRef.current.options;
+                if (provider && baseOptions && baseOptions.providers) {
+                  const mergedOptions = {
+                    ...baseOptions,
+                    providers: { ...baseOptions.providers, wb: provider },
+                  };
+                  setStateData((prev) => (prev ? { ...prev, options: mergedOptions } : prev));
+                  const sd = stateDataRef.current;
+                  setPrefsState((prev) =>
+                    reconcilePrefsOnServerState(
+                      prev,
+                      (prev && prev.savedPrefs) || {},
+                      sd && sd.codex,
+                      mergedOptions,
+                      sd && sd.opencode
+                    )
+                  );
+                }
+              }
+              return;
+            }
+
+            // Manual click: authorize upstream-only additions, then reload the
+            // allowlist-filtered state so the row shows the effective catalog.
+            const authPayload = await fetchJson(ENDPOINTS.modelsAuthorize, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+              body: JSON.stringify({ provider: 'wb' }),
+              ...(controller ? { signal: controller.signal } : {}),
+            });
+            if (!mountedRef.current) return;
+            const addedCount =
+              authPayload && Array.isArray(authPayload.added) ? authPayload.added.length : 0;
+            await loadState({ silent: true });
+            if (!mountedRef.current) return;
+            setWbModelsRefresh({ status: 'ok', at: Date.now(), added: addedCount });
+          } catch (err) {
+            if (!mountedRef.current) return;
+            if (err && err.name === 'AbortError') {
+              // Hidden/unmount aborts clear the controller reference first.
+              if (silent || wbModelsControllerRef.current !== controller) return;
+              setWbModelsRefresh({
+                status: 'error',
+                message: timedOut ? t('wb.models.timeout') : (err.message || t('wb.models.timeout')),
+              });
+              return;
+            }
+            if (silent) return;
+            setWbModelsRefresh({
+              status: 'error',
+              message: err && err.message ? err.message : 'Network error',
+            });
+          } finally {
+            if (timer) clearTimeout(timer);
+            untrackController(controller);
+            if (wbModelsControllerRef.current === controller) {
+              wbModelsControllerRef.current = null;
+            }
+            // A late-settling run that was already superseded by hide/unmount or
+            // a newer run must not release the newer run's in-flight lock.
+            if (wbModelsRunSeqRef.current === runSeq) {
+              wbModelsInFlightRef.current = false;
+              wbModelsSilentRef.current = false;
+              const doc = typeof document !== 'undefined' ? document : null;
+              const visible = !(doc && doc.visibilityState === 'hidden');
+              const runQueuedManual = Boolean(
+                wbModelsQueuedManualRef.current && mountedRef.current && visible
+              );
+              wbModelsQueuedManualRef.current = false;
+              if (runQueuedManual && wbModelsRefreshRef.current) {
+                void wbModelsRefreshRef.current.refresh({ silent: false });
+              }
+            }
+          }
+        }, [trackController, untrackController, loadState, t]);
+
+        const maybeAutoRefreshWbModels = useCallback(() => {
+          if (!mountedRef.current) return;
+          const doc = typeof document !== 'undefined' ? document : null;
+          const wb =
+            stateDataRef.current &&
+            stateDataRef.current.options &&
+            stateDataRef.current.options.providers
+              ? stateDataRef.current.options.providers.wb
+              : null;
+          const now = Date.now();
+          if (
+            !shouldAutoRefreshWbModels({
+              catalogStale: Boolean(wb && wb.catalogStale === true),
+              visible: !(doc && doc.visibilityState === 'hidden'),
+              inFlight: wbModelsInFlightRef.current,
+              lastAutoAt: wbModelsLastAutoRef.current,
+              now,
+              intervalMs: WB_MODELS_AUTO_REFRESH_MS,
+            })
+          ) {
+            return;
+          }
+          wbModelsLastAutoRef.current = now;
+          void refreshWbModels({ silent: true });
+        }, [refreshWbModels]);
+
+        wbModelsRefreshRef.current = { refresh: refreshWbModels, maybeAuto: maybeAutoRefreshWbModels };
+
         useEffect(() => {
           mountedRef.current = true;
           const doc = typeof document !== 'undefined' ? document : null;
@@ -2151,7 +2477,10 @@ window.__ModuleLoader__.load({
             stopPolling();
             pollTimerRef.current = setInterval(() => {
               if (manualQuotaRef.current || doc?.visibilityState === 'hidden') return;
-              void loadState({ silent: true });
+              void loadState({ silent: true }).then(() => {
+                const api = wbModelsRefreshRef.current;
+                if (api && typeof api.maybeAuto === 'function') api.maybeAuto();
+              });
             }, AUTO_REFRESH_MS);
           };
 
@@ -2169,6 +2498,18 @@ window.__ModuleLoader__.load({
               abortGetRequest();
               manualQuotaRef.current?.abort();
               manualQuotaRef.current = null;
+              ++wbModelsRunSeqRef.current;
+              wbModelsQueuedManualRef.current = false;
+              const wbCtrl = wbModelsControllerRef.current;
+              if (wbCtrl) {
+                wbModelsControllerRef.current = null;
+                try {
+                  wbCtrl.abort();
+                } catch {}
+              }
+              wbModelsInFlightRef.current = false;
+              wbModelsSilentRef.current = false;
+              setWbModelsRefresh(null);
               setAgySync(null);
               setRefreshing(false);
             } else {
@@ -2430,6 +2771,7 @@ window.__ModuleLoader__.load({
                 const noteText = t(noteKey);
                 const showNote = noteText && noteText !== noteKey;
                 const isOpencodeManaged = id === 'opencode' && shouldDisableEffortSelect(id, efforts);
+                const catalogMeta = catalogSourceMeta(prov, t);
                 const selectedModelEntry = id === 'opencode' ? getModelEntry(options, id, cur.model) : null;
                 const opencodeContextMeta = id === 'opencode' ? getOpencodeContextMeta(selectedModelEntry, t) : null;
                 const opencodeRegionMeta = id === 'opencode' ? getOpencodeRegionMeta(selectedModelEntry, t) : null;
@@ -2448,6 +2790,18 @@ window.__ModuleLoader__.load({
                       'span',
                       { className: 'sb-pref-label' },
                       prov.label || id,
+                      catalogMeta
+                        ? h(
+                            'span',
+                            {
+                              className: 'sb-badge sb-badge-' + catalogMeta.tone + ' sb-catalog-badge',
+                              title: catalogMeta.title,
+                              'data-catalog-source': catalogMeta.source,
+                              'data-catalog-stale': catalogMeta.stale ? 'true' : 'false',
+                            },
+                            catalogMeta.text
+                          )
+                        : null,
                       rowDirty ? h('span', { className: 'sb-badge sb-badge-warn' }, t('prefs.dirtyBadge')) : null
                     ),
                     h(
@@ -2529,7 +2883,45 @@ window.__ModuleLoader__.load({
                                 )
                               ),
                             ]
-                      )
+                      ),
+                      id === 'wb'
+                        ? h(
+                            'span',
+                            { className: 'sb-wb-models' },
+                            h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'sb-btn',
+                                disabled: saving || wbModelsBusy,
+                                title: t('wb.models.updateTitle'),
+                                onClick: () => void refreshWbModels({ silent: false }),
+                              },
+                              wbModelsBusy ? t('wb.models.updating') : t('wb.models.update')
+                            ),
+                            wbModelsRefresh && wbModelsRefresh.status === 'ok'
+                              ? h(
+                                  'span',
+                                  { className: 'sb-msg-ok', role: 'status' },
+                                  typeof wbModelsRefresh.added === 'number'
+                                    ? wbModelsRefresh.added > 0
+                                      ? t('wb.models.updatedAuthorized', {
+                                          count: wbModelsRefresh.added,
+                                          time: formatTimeShort(wbModelsRefresh.at),
+                                        })
+                                      : t('wb.models.updatedNoNew')
+                                    : t('wb.models.updated', { time: formatTimeShort(wbModelsRefresh.at) })
+                                )
+                              : null,
+                            wbModelsRefresh && wbModelsRefresh.status === 'error'
+                              ? h(
+                                  'span',
+                                  { className: 'sb-msg-err', role: 'alert' },
+                                  t('wb.models.error', { message: wbModelsRefresh.message })
+                                )
+                              : null
+                          )
+                        : null
                     )
                   ),
                   showNote
@@ -2851,10 +3243,13 @@ window.__ModuleLoader__.load({
       value: {
         DICTS,
         PROVIDER_ORDER,
+        WB_MODELS_AUTO_REFRESH_MS,
+        shouldAutoRefreshWbModels,
         createTranslator,
         fetchJson,
         agySourceText,
         codexSourceText,
+        catalogSourceMeta,
         syncAgyQuota,
         isConflictError,
         getProviderKeys,

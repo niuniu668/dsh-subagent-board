@@ -1057,3 +1057,72 @@ test('10) resolveAgyEnvAndBin + default spawn runner read proxyUrl/agyBin from c
   assert.equal(sTimeout.options.providers.agy.models.length, 8);
   assert.ok(failCalls[1].child.killedWith.includes('SIGKILL'));
 });
+
+test('11) catalogSource/catalogUpdatedAt/catalogStale metadata for agy CLI live, cache, last-good, static, and force refresh with fixed clock', async (t) => {
+  let clock = Date.parse('2026-12-23T08:00:00.000Z');
+  let mode = 'ok';
+
+  const board = createBoard({
+    homeDir: tempHome(t),
+    quotaService: quotaStub,
+    now: () => clock,
+    agyModelsCacheTtlMs: 300_000,
+    agyModelsRetryCooldownMs: 30_000,
+    agyModelsTimeoutMs: 100,
+    agyModelsWaitMs: 80,
+    runAgyModels: async () => {
+      if (mode === 'fail') throw new Error('agy error Bearer secret_xyz');
+      return REAL_23_AGY_CLI_STDOUT;
+    },
+  });
+  t.after(() => board.dispose());
+
+  // First load -> live
+  const s1 = await board.getState();
+  assert.equal(s1.options.providers.agy.catalogSource, 'live');
+  assert.equal(s1.options.providers.agy.catalogUpdatedAt, new Date(clock).toISOString());
+  assert.equal(s1.options.providers.agy.catalogStale, false);
+  assert.equal(s1.options.providers.agy.catalogError, undefined);
+  // Providers without llm / opencodeCatalog are honestly labeled static
+  for (const pid of ['codex', 'wb', 'opencode']) {
+    assert.equal(s1.options.providers[pid].catalogSource, 'static', `${pid} should be static`);
+    assert.equal(s1.options.providers[pid].catalogUpdatedAt, null, `${pid} updatedAt should be null`);
+    assert.equal(s1.options.providers[pid].catalogStale, true, `${pid} should be stale`);
+  }
+
+  // Within TTL -> cache
+  clock += 60_000;
+  const s2 = await board.getState();
+  assert.equal(s2.options.providers.agy.catalogSource, 'cache');
+  assert.equal(s2.options.providers.agy.catalogUpdatedAt, s1.options.providers.agy.catalogUpdatedAt);
+  assert.equal(s2.options.providers.agy.catalogStale, false);
+
+  // Forced refresh on a non-advancing clock still marks 'live'
+  const sForce = await board.getState({ force: true });
+  assert.equal(sForce.options.providers.agy.catalogSource, 'live');
+  assert.equal(sForce.options.providers.agy.catalogStale, false);
+
+  // Past TTL and failing -> last-good + stale + redacted error
+  clock += 300_000;
+  mode = 'fail';
+  const sFail = await board.getState();
+  assert.equal(sFail.options.providers.agy.catalogSource, 'last-good');
+  assert.equal(sFail.options.providers.agy.catalogUpdatedAt, sForce.options.providers.agy.catalogUpdatedAt);
+  assert.equal(sFail.options.providers.agy.catalogStale, true);
+  assert.match(sFail.options.providers.agy.catalogError, /\[redacted\]/);
+  assert.doesNotMatch(sFail.options.providers.agy.catalogError, /secret_xyz/);
+
+  // Brand new board with failing CLI and no llm -> static + null updatedAt + stale
+  const boardStatic = createBoard({
+    homeDir: tempHome(t),
+    quotaService: quotaStub,
+    agyModelsWaitMs: 80,
+    runAgyModels: async () => { throw new Error('cli missing'); },
+  });
+  t.after(() => boardStatic.dispose());
+  const sStatic = await boardStatic.getState();
+  assert.equal(sStatic.options.providers.agy.catalogSource, 'static');
+  assert.equal(sStatic.options.providers.agy.catalogUpdatedAt, null);
+  assert.equal(sStatic.options.providers.agy.catalogStale, true);
+  assert.match(sStatic.options.providers.agy.catalogError, /cli missing/);
+});

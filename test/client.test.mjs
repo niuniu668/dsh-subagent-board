@@ -1608,3 +1608,836 @@ test('opencode disk align: validates settings model, normalizes effort on adopt,
   failNetwork = true;
   assert.equal(await h.syncOpencodeHotSettings('opencode/free-only'), false, 'network failure must surface the disk-only hint');
 });
+
+test('catalogSourceMeta formats all 5 sources in zh/en with stale markers, tooltips, and safe fallbacks', () => {
+  const mod = loadClientModule();
+  const h = mod.factory(createFakeReact().fakeRequire).__test;
+  const now = new Date(2026, 11, 23, 16, 0, 0).getTime();
+  const sampled = new Date(2026, 11, 23, 15, 55, 0).toISOString();
+  const trZh = h.createTranslator({ getLocale: () => 'zh-CN' });
+  const trEn = h.createTranslator({ getLocale: () => 'en-US' });
+
+  // Missing / unknown source returns null (backward compatible with older Hosts)
+  assert.equal(h.catalogSourceMeta(null, trZh, now), null);
+  assert.equal(h.catalogSourceMeta({}, trZh, now), null);
+  assert.equal(h.catalogSourceMeta({ catalogSource: 'mystery' }, trZh, now), null);
+
+  // Fresh live
+  const liveZh = h.catalogSourceMeta({ catalogSource: 'live', catalogUpdatedAt: sampled, catalogStale: false }, trZh, now);
+  assert.equal(liveZh.stale, false);
+  assert.equal(liveZh.tone, 'ok');
+  assert.equal(liveZh.text, '实时 · 15:55');
+  assert.match(liveZh.title, /15:55/);
+  assert.doesNotMatch(liveZh.text, /^!/);
+
+  // Fresh cache
+  const cacheEn = h.catalogSourceMeta({ catalogSource: 'cache', catalogUpdatedAt: sampled, catalogStale: false }, trEn, now);
+  assert.equal(cacheEn.stale, false);
+  assert.equal(cacheEn.tone, 'idle');
+  assert.equal(cacheEn.text, 'Cached · 15:55');
+  assert.match(cacheEn.title, /TTL cache/);
+
+  // Stale live/cache (missing timestamp or catalogStale:true) gets warn + '!'
+  const staleCacheZh = h.catalogSourceMeta({ catalogSource: 'cache', catalogUpdatedAt: sampled, catalogStale: true }, trZh, now);
+  assert.equal(staleCacheZh.stale, true);
+  assert.equal(staleCacheZh.tone, 'warn');
+  assert.equal(staleCacheZh.text, '! 缓存 · 15:55');
+  assert.match(staleCacheZh.title, /过期/);
+
+  const liveNoTimeEn = h.catalogSourceMeta({ catalogSource: 'live', catalogUpdatedAt: null, catalogStale: false }, trEn, now);
+  assert.equal(liveNoTimeEn.stale, true);
+  assert.equal(liveNoTimeEn.tone, 'warn');
+  assert.equal(liveNoTimeEn.text, '! Live');
+
+  // last-good / static / fallback always warn + '!'
+  const lastGoodZh = h.catalogSourceMeta({
+    catalogSource: 'last-good',
+    catalogUpdatedAt: sampled,
+    catalogStale: true,
+    catalogError: 'cli exit 1',
+  }, trZh, now);
+  assert.equal(lastGoodZh.stale, true);
+  assert.equal(lastGoodZh.tone, 'warn');
+  assert.equal(lastGoodZh.text, '! 上次结果 · 15:55');
+  assert.match(lastGoodZh.title, /上次成功/);
+  assert.match(lastGoodZh.title, /cli exit 1/);
+
+  const staticZh = h.catalogSourceMeta({ catalogSource: 'static', catalogUpdatedAt: null, catalogStale: true }, trZh, now);
+  assert.equal(staticZh.stale, true);
+  assert.equal(staticZh.tone, 'warn');
+  assert.equal(staticZh.text, '! 静态目录');
+  assert.match(staticZh.title, /静态兜底/);
+
+  const fallbackEn = h.catalogSourceMeta({ catalogSource: 'fallback', catalogUpdatedAt: sampled, catalogStale: true }, trEn, now);
+  assert.equal(fallbackEn.stale, true);
+  assert.equal(fallbackEn.tone, 'warn');
+  assert.equal(fallbackEn.text, '! Fallback · 15:55');
+  assert.match(fallbackEn.title, /Static catalog merged/);
+});
+
+test('rendered UI: all 4 provider rows show catalog source badges separate from quota card timestamp', async () => {
+  const sampleTime = new Date(2026, 11, 23, 15, 55, 0).toISOString();
+  const quotaTime = new Date(2026, 11, 23, 15, 58, 42).toISOString();
+  const mod = loadClientModule({
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    async fetch() {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          ok: true,
+          prefs: {
+            agy: { model: 'm-agy', effort: 'high' },
+            codex: { model: 'm-codex', effort: 'high' },
+            wb: { model: 'm-wb', effort: 'low' },
+            opencode: { model: 'opencode/m-oc', effort: 'default' },
+          },
+          options: {
+            providers: {
+              agy: {
+                label: 'agy',
+                models: [{ id: 'm-agy', label: 'Model A' }],
+                efforts: ['high'],
+                defaultPrefs: { model: 'm-agy', effort: 'high' },
+                catalogSource: 'last-good',
+                catalogUpdatedAt: sampleTime,
+                catalogStale: true,
+                catalogError: 'agy timeout',
+              },
+              codex: {
+                label: 'codex',
+                models: [{ id: 'm-codex', label: 'Model C' }],
+                efforts: ['high'],
+                defaultPrefs: { model: 'm-codex', effort: 'high' },
+                catalogSource: 'static',
+                catalogUpdatedAt: null,
+                catalogStale: true,
+              },
+              wb: {
+                label: 'wb',
+                models: [{ id: 'm-wb', label: 'Model W' }],
+                efforts: ['low'],
+                defaultPrefs: { model: 'm-wb', effort: 'low' },
+                catalogSource: 'live',
+                catalogUpdatedAt: sampleTime,
+                catalogStale: false,
+              },
+              opencode: {
+                label: 'OpenCode',
+                models: [{ id: 'opencode/m-oc', label: 'Model O' }],
+                efforts: ['default'],
+                defaultPrefs: { model: 'opencode/m-oc', effort: 'default' },
+                catalogSource: 'cache',
+                catalogUpdatedAt: sampleTime,
+                catalogStale: false,
+              },
+            },
+          },
+          quota: {
+            updatedAt: quotaTime,
+            items: [
+              { id: 'codex', label: 'Codex', ok: true, dataSource: 'local', dataUpdatedAt: quotaTime, windows: [{ id: 'primary', name: '5h', usedPercent: 12 }] },
+            ],
+          },
+        }),
+      };
+    },
+  });
+
+  const hooks = [], effects = [];
+  let pos;
+  const react = {
+    ...createFakeReact().fakeRequire('react'),
+    createElement: (type, props, ...children) => ({ type, props, children: children.flat(Infinity) }),
+    useState(init) {
+      const i = pos++;
+      if (!(i in hooks)) hooks[i] = typeof init === 'function' ? init() : init;
+      return [hooks[i], (next) => { hooks[i] = typeof next === 'function' ? next(hooks[i]) : next; }];
+    },
+    useRef(init) { return hooks[pos++] ??= { current: init }; },
+    useEffect(fn) { effects.push(fn); },
+  };
+  let Board;
+  mod.factory(() => react).apply({
+    locale: { current: 'zh-CN' },
+    slots: { inject(_s, fn) { fn(); }, register(_m, c) { Board = c; } },
+  });
+  const render = () => {
+    pos = 0;
+    const nodes = [];
+    const visit = (node) => {
+      if (node && typeof node === 'object') {
+        nodes.push(node);
+        if (Array.isArray(node.children)) node.children.forEach(visit);
+      }
+    };
+    visit(Board());
+    return nodes;
+  };
+  render();
+  const cleanups = effects.map((fn) => fn()).filter(Boolean);
+  try {
+    await tick();
+    const nodes = render();
+
+    const badges = nodes.filter(
+      (n) => n.type === 'span' && n.props && typeof n.props.className === 'string' && n.props.className.includes('sb-catalog-badge'),
+    );
+    assert.equal(badges.length, 4, 'expected 4 catalog badges (one per provider row)');
+
+    const bySource = new Map(badges.map((b) => [b.props['data-catalog-source'], b]));
+    assert.equal(bySource.get('last-good').props['data-catalog-stale'], 'true');
+    assert.match(bySource.get('last-good').props.className, /sb-badge-warn/);
+    assert.match(bySource.get('last-good').children.join(''), /^! 上次结果 · 15:55$/);
+    assert.match(bySource.get('last-good').props.title, /agy timeout/);
+
+    assert.equal(bySource.get('static').props['data-catalog-stale'], 'true');
+    assert.match(bySource.get('static').props.className, /sb-badge-warn/);
+    assert.equal(bySource.get('static').children.join(''), '! 静态目录');
+
+    assert.equal(bySource.get('live').props['data-catalog-stale'], 'false');
+    assert.match(bySource.get('live').props.className, /sb-badge-ok/);
+    assert.equal(bySource.get('live').children.join(''), '实时 · 15:55');
+
+    assert.equal(bySource.get('cache').props['data-catalog-stale'], 'false');
+    assert.match(bySource.get('cache').props.className, /sb-badge-idle/);
+    assert.equal(bySource.get('cache').children.join(''), '缓存 · 15:55');
+
+    // Header time still displays quota.updatedAt (15:58:42), separate from catalog sample time (15:55)
+    const headerTime = nodes.find((n) => n.type === 'span' && n.props && n.props.className === 'sb-header-time');
+    assert.ok(headerTime);
+    assert.match(headerTime.children.join(''), /15:58:42/);
+  } finally {
+    cleanups.forEach((fn) => fn());
+  }
+});
+
+// ---------------------------------------------------------------------------
+// wb model catalog refresh
+// ---------------------------------------------------------------------------
+
+function jsonResponse(body, status = 200) {
+  return { ok: status >= 200 && status < 300, status, text: async () => JSON.stringify(body) };
+}
+
+function makeWbProvider(overrides = {}) {
+  return {
+    label: 'wb',
+    models: [{ id: 'w1', label: 'W1' }, { id: 'w2', label: 'W2' }],
+    efforts: ['low', 'high'],
+    defaultPrefs: { model: 'w1', effort: 'low' },
+    catalogSource: 'live',
+    catalogUpdatedAt: new Date().toISOString(),
+    catalogStale: false,
+    ...overrides,
+  };
+}
+
+function makeBoardState(wbOverrides = {}, prefsWb = { model: 'w1', effort: 'low' }) {
+  return {
+    ok: true,
+    prefs: {
+      agy: { model: 'a1', effort: 'high' },
+      codex: { model: 'c1', effort: 'high' },
+      wb: prefsWb,
+      opencode: { model: 'oc1', effort: 'default' },
+    },
+    options: {
+      providers: {
+        agy: { label: 'agy', models: [{ id: 'a1', label: 'A1' }], efforts: ['high'], defaultPrefs: { model: 'a1', effort: 'high' } },
+        codex: { label: 'codex', models: [{ id: 'c1', label: 'C1' }], efforts: ['high'], defaultPrefs: { model: 'c1', effort: 'high' } },
+        wb: makeWbProvider(wbOverrides),
+        opencode: { label: 'OpenCode', models: [{ id: 'oc1', label: 'OC1' }], efforts: ['default'], defaultPrefs: { model: 'oc1', effort: 'default' } },
+      },
+    },
+    quota: { updatedAt: null, items: [] },
+  };
+}
+
+function mountBoard({ fetchImpl, document: doc, setInterval: setIntervalImpl, clearInterval: clearIntervalImpl, setTimeout: setTimeoutImpl, clearTimeout: clearTimeoutImpl } = {}) {
+  const calls = [];
+  const sandbox = {
+    AbortController,
+    setTimeout: setTimeoutImpl || setTimeout,
+    clearTimeout: clearTimeoutImpl || clearTimeout,
+    setInterval: setIntervalImpl || (() => 1),
+    clearInterval: clearIntervalImpl || (() => {}),
+    async fetch(url, init) {
+      calls.push({ url, ...(init || {}) });
+      return fetchImpl(url, init, calls.length);
+    },
+  };
+  if (doc) sandbox.document = doc;
+  const mod = loadClientModule(sandbox);
+  const hooks = [];
+  const effects = [];
+  let pos = 0;
+  const react = {
+    ...createFakeReact().fakeRequire('react'),
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity) }),
+    useState(init) {
+      const i = pos++;
+      if (!(i in hooks)) hooks[i] = typeof init === 'function' ? init() : init;
+      return [hooks[i], (next) => { hooks[i] = typeof next === 'function' ? next(hooks[i]) : next; }];
+    },
+    useRef(init) { return (hooks[pos++] ??= { current: init }); },
+    useEffect(fn) { effects.push(fn); },
+  };
+  let Board;
+  mod.factory(() => react).apply({
+    locale: { current: 'en' },
+    slots: { inject(_s, fn) { fn(); }, register(_m, c) { Board = c; } },
+  });
+  const render = () => {
+    pos = 0;
+    const nodes = [];
+    const visit = (node) => {
+      if (node && typeof node === 'object') {
+        nodes.push(node);
+        if (Array.isArray(node.children)) node.children.forEach(visit);
+      }
+    };
+    visit(Board());
+    return {
+      nodes,
+      button: (text) => {
+        const found = nodes.find((n) => n.type === 'button' && n.children.includes(text));
+        return found ? found.props : null;
+      },
+      has: (text) => nodes.some((n) => n.children.some((x) => typeof x === 'string' && x.includes(text))),
+      select: (ariaLabel) => nodes.find((n) => n.type === 'select' && n.props['aria-label'] === ariaLabel),
+    };
+  };
+  render();
+  const cleanups = effects.map((fn) => fn()).filter(Boolean);
+  return { render, cleanups, calls, hooks };
+}
+
+test('wb models refresh helper throttles on stale catalog, visibility, in-flight and interval', () => {
+  const h = loadClientModule().factory(createFakeReact().fakeRequire).__test;
+  const interval = h.WB_MODELS_AUTO_REFRESH_MS;
+  assert.equal(interval, 15 * 60 * 1000);
+  assert.equal(h.shouldAutoRefreshWbModels({ catalogStale: true, now: 1000 }), true);
+  assert.equal(h.shouldAutoRefreshWbModels({ catalogStale: false, now: 1000 }), false);
+  assert.equal(h.shouldAutoRefreshWbModels({ catalogStale: true, visible: false, now: 1000 }), false);
+  assert.equal(h.shouldAutoRefreshWbModels({ catalogStale: true, inFlight: true, now: 1000 }), false);
+  assert.equal(h.shouldAutoRefreshWbModels({ catalogStale: true, lastAutoAt: 1000, now: 1000 + interval - 1 }), false);
+  assert.equal(h.shouldAutoRefreshWbModels({ catalogStale: true, lastAutoAt: 1000, now: 1000 + interval }), true);
+  assert.equal(
+    h.shouldAutoRefreshWbModels({ catalogStale: true, lastAutoAt: 1000, now: 1500, intervalMs: 400 }),
+    true
+  );
+});
+
+test('rendered wb row: Update models refreshes, authorizes new models, then reloads state', async () => {
+  const initial = makeBoardState();
+  const updated = makeBoardState(
+    { models: [{ id: 'w2', label: 'W2' }, { id: 'w1', label: 'W1' }] },
+    { model: 'w1', effort: 'low' }
+  );
+  let stateCalls = 0;
+  const m = mountBoard({
+    fetchImpl: (url) => {
+      if (String(url).startsWith('/plugins/subagent-board/state')) {
+        stateCalls += 1;
+        return jsonResponse(stateCalls === 1 ? initial : updated);
+      }
+      if (url === '/plugins/subagent-board/models/refresh') {
+        return jsonResponse({
+          ok: true,
+          provider: makeWbProvider({ models: [{ id: 'w2', label: 'W2' }, { id: 'w1', label: 'W1' }] }),
+        });
+      }
+      if (url === '/plugins/subagent-board/models/authorize') {
+        return jsonResponse({ ok: true, added: [{ provider: 'workbuddy', model: 'w2' }], changed: true });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  await tick();
+  const before = m.render();
+  assert.ok(before.button('Update models'), 'expected wb Update models button');
+
+  before.button('Update models').onClick();
+  await tick();
+  await tick();
+  await tick();
+
+  const refreshIdx = m.calls.findIndex((c) => c.url === '/plugins/subagent-board/models/refresh');
+  const authIdx = m.calls.findIndex((c) => c.url === '/plugins/subagent-board/models/authorize');
+  const stateAfterIdx = m.calls.findIndex(
+    (c, i) => i > authIdx && String(c.url).startsWith('/plugins/subagent-board/state')
+  );
+  assert.ok(refreshIdx >= 0, 'expected POST to models/refresh');
+  assert.ok(authIdx > refreshIdx, 'authorize must follow refresh');
+  assert.ok(stateAfterIdx > authIdx, 'state reload must follow authorize');
+
+  const post = m.calls[refreshIdx];
+  assert.equal(post.method, 'POST');
+  assert.equal(post.credentials, 'same-origin');
+  assert.equal(post.headers['Content-Type'], 'application/json');
+  assert.deepEqual(JSON.parse(post.body), { provider: 'wb' });
+
+  const auth = m.calls[authIdx];
+  assert.equal(auth.method, 'POST');
+  assert.equal(auth.credentials, 'same-origin');
+  assert.equal(auth.headers['Content-Type'], 'application/json');
+  assert.deepEqual(JSON.parse(auth.body), { provider: 'wb' });
+
+  const after = m.render();
+  assert.ok(after.has('Updated · authorized 1 new model'), 'expected authorized count feedback');
+  const wbModel = after.select('wb model');
+  assert.ok(wbModel.children.some((opt) => opt && opt.props && opt.props.value === 'w2'));
+  m.cleanups.forEach((fn) => fn());
+});
+
+test('rendered wb row: browserRoute is called same-origin before authorize, then state is re-fetched', async () => {
+  const initial = makeBoardState();
+  const updatedState = makeBoardState(
+    { models: [{ id: 'w3', label: 'W3' }], defaultPrefs: { model: 'w3', effort: 'low' } },
+    { model: 'w3', effort: 'low' }
+  );
+  let stateCalls = 0;
+  const browserRoute = '/plugins/dsh-connect-workbuddy/models/refresh?region=cn';
+  const m = mountBoard({
+    fetchImpl: (url) => {
+      if (String(url).startsWith('/plugins/subagent-board/state')) {
+        stateCalls += 1;
+        return jsonResponse(stateCalls === 1 ? initial : updatedState);
+      }
+      if (url === '/plugins/subagent-board/models/refresh') {
+        return jsonResponse({
+          ok: true,
+          provider: makeWbProvider(),
+          upstream: { attempted: true, accepted: false, browserRoute, browserMethod: 'POST', browserBody: { region: 'cn' } },
+        });
+      }
+      if (url === browserRoute) return jsonResponse({ ok: true });
+      if (url === '/plugins/subagent-board/models/authorize') {
+        return jsonResponse({ ok: true, added: [], changed: false });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  await tick();
+  m.render().button('Update models').onClick();
+  await tick();
+  await tick();
+  await tick();
+  await tick();
+
+  const refreshIdx = m.calls.findIndex((c) => c.url === '/plugins/subagent-board/models/refresh');
+  const browserIdx = m.calls.findIndex((c) => c.url === browserRoute);
+  const authIdx = m.calls.findIndex((c) => c.url === '/plugins/subagent-board/models/authorize');
+  const stateAfterIdx = m.calls.findIndex(
+    (c, i) => i > authIdx && String(c.url).startsWith('/plugins/subagent-board/state')
+  );
+  assert.ok(browserIdx > refreshIdx, 'browser route must follow refresh');
+  assert.ok(authIdx > browserIdx, 'authorize must follow the browser route');
+  assert.ok(stateAfterIdx > authIdx, 'expected a state re-fetch after authorize');
+
+  const browserCall = m.calls[browserIdx];
+  assert.equal(browserCall.method, 'POST');
+  assert.equal(browserCall.credentials, 'same-origin');
+  assert.deepEqual(JSON.parse(browserCall.body), { region: 'cn' });
+
+  const ui = m.render();
+  assert.ok(ui.has('Updated · no new models'), 'expected N=0 feedback');
+  assert.ok(ui.select('wb model').children.some((opt) => opt && opt.props && opt.props.value === 'w3'));
+  m.cleanups.forEach((fn) => fn());
+});
+
+test('rendered wb row: refresh failures keep the old list, show a readable error, and allow retry', async () => {
+  const initial = makeBoardState();
+  const updated = makeBoardState(
+    { models: [{ id: 'w9', label: 'W9' }], defaultPrefs: { model: 'w9', effort: 'low' } },
+    { model: 'w9', effort: 'low' }
+  );
+  let fail = true;
+  let stateCalls = 0;
+  const freshWb = makeWbProvider({ models: [{ id: 'w9', label: 'W9' }] });
+  const m = mountBoard({
+    fetchImpl: (url) => {
+      if (String(url).startsWith('/plugins/subagent-board/state')) {
+        stateCalls += 1;
+        return jsonResponse(stateCalls === 1 ? initial : updated);
+      }
+      if (url === '/plugins/subagent-board/models/refresh') {
+        return fail
+          ? jsonResponse({ ok: false, error: { code: 'INTERNAL_ERROR', message: 'boom' } }, 500)
+          : jsonResponse({ ok: true, provider: freshWb });
+      }
+      if (url === '/plugins/subagent-board/models/authorize') {
+        return jsonResponse({ ok: true, added: [{ provider: 'workbuddy', model: 'w9' }], changed: true });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  await tick();
+  m.render().button('Update models').onClick();
+  await tick();
+  await tick();
+  let ui = m.render();
+  assert.ok(ui.has('Update failed: boom'));
+  assert.ok(ui.select('wb model').children.some((opt) => opt && opt.props && opt.props.value === 'w1'));
+  assert.equal(ui.button('Update models').disabled, false, 'retry allowed after failure');
+
+  fail = false;
+  ui.button('Update models').onClick();
+  await tick();
+  await tick();
+  await tick();
+  ui = m.render();
+  assert.ok(ui.has('Updated · authorized 1 new model'));
+  assert.ok(ui.select('wb model').children.some((opt) => opt && opt.props && opt.props.value === 'w9'));
+  m.cleanups.forEach((fn) => fn());
+});
+
+test('rendered wb row: authorize failure keeps the old list and shows a readable error', async () => {
+  const initial = makeBoardState();
+  let stateCalls = 0;
+  const m = mountBoard({
+    fetchImpl: (url) => {
+      if (String(url).startsWith('/plugins/subagent-board/state')) {
+        stateCalls += 1;
+        return jsonResponse(initial);
+      }
+      if (url === '/plugins/subagent-board/models/refresh') {
+        return jsonResponse({ ok: true, provider: makeWbProvider() });
+      }
+      if (url === '/plugins/subagent-board/models/authorize') {
+        return jsonResponse(
+          { ok: false, error: { code: 'AUTHORIZE_FAILED', message: 'authorize boom' } },
+          500
+        );
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  await tick();
+  m.render().button('Update models').onClick();
+  await tick();
+  await tick();
+
+  const ui = m.render();
+  assert.ok(ui.has('Update failed: authorize boom'));
+  assert.ok(ui.select('wb model').children.some((opt) => opt && opt.props && opt.props.value === 'w1'));
+  assert.equal(ui.button('Update models').disabled, false, 'retry allowed after authorize failure');
+  assert.equal(stateCalls, 1, 'no state reload after authorize failure');
+  m.cleanups.forEach((fn) => fn());
+});
+
+test('rendered wb row: repeated clicks do not run concurrent refreshes', async () => {
+  const initial = makeBoardState();
+  let release;
+  let posts = 0;
+  const m = mountBoard({
+    fetchImpl: (url) => {
+      if (String(url).startsWith('/plugins/subagent-board/state')) return jsonResponse(initial);
+      if (url === '/plugins/subagent-board/models/refresh') {
+        posts += 1;
+        return new Promise((resolve) => { release = () => resolve(jsonResponse({ ok: true, provider: makeWbProvider() })); });
+      }
+      if (url === '/plugins/subagent-board/models/authorize') {
+        return jsonResponse({ ok: true, added: [], changed: false });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  await tick();
+  const ui = m.render();
+  ui.button('Update models').onClick();
+  ui.button('Update models').onClick();
+  await tick();
+  assert.equal(posts, 1, 'second click must be ignored while in flight');
+  release();
+  await tick();
+  await tick();
+  await tick();
+  assert.ok(m.render().has('Updated · no new models'), 'manual retry completes cleanly after in-flight click');
+  m.cleanups.forEach((fn) => fn());
+});
+
+test('rendered wb row: auto refresh runs once when stale, and hide/unmount abort in-flight requests', async () => {
+  const initial = makeBoardState({ catalogStale: true });
+  let onInterval = null;
+  let onVisibility = null;
+  const doc = {
+    visibilityState: 'visible',
+    addEventListener(name, fn) { if (name === 'visibilitychange') onVisibility = fn; },
+    removeEventListener(name, fn) { if (name === 'visibilitychange' && fn === onVisibility) onVisibility = null; },
+  };
+  const pending = [];
+  let posts = 0;
+  const m = mountBoard({
+    document: doc,
+    setInterval: (fn) => { onInterval = fn; return 1; },
+    clearInterval: () => { onInterval = null; },
+    fetchImpl: (url, init) => {
+      if (String(url).startsWith('/plugins/subagent-board/state')) return jsonResponse(initial);
+      if (url === '/plugins/subagent-board/models/refresh') {
+        posts += 1;
+        return new Promise((_resolve, reject) => {
+          pending.push(reject);
+          init.signal.addEventListener('abort', () => {
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          }, { once: true });
+        });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  await tick();
+  m.render();
+  assert.ok(onInterval, 'expected polling interval');
+  onInterval();
+  await tick();
+  await tick();
+  assert.equal(posts, 1, 'stale catalog triggers one automatic refresh');
+  onInterval();
+  await tick();
+  await tick();
+  assert.equal(posts, 1, 'throttle prevents a second automatic refresh');
+
+  doc.visibilityState = 'hidden';
+  onVisibility();
+  await tick();
+  const postCall = m.calls.find((c) => c.url === '/plugins/subagent-board/models/refresh');
+  assert.equal(postCall.signal.aborted, true, 'hide aborts the in-flight wb refresh');
+
+  doc.visibilityState = 'visible';
+  onVisibility();
+  await tick();
+  m.render().button('Update models').onClick();
+  await tick();
+  m.cleanups.forEach((fn) => fn());
+  await tick();
+  const lastPost = m.calls.filter((c) => c.url === '/plugins/subagent-board/models/refresh').pop();
+  assert.equal(lastPost.signal.aborted, true, 'unmount aborts the in-flight wb refresh');
+});
+
+test('rendered wb row: automatic refresh never calls the authorize route', async () => {
+  const initial = makeBoardState({ catalogStale: true });
+  let onInterval = null;
+  let refreshCalls = 0;
+  let authorizeCalls = 0;
+  const doc = {
+    visibilityState: 'visible',
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const m = mountBoard({
+    document: doc,
+    setInterval: (fn) => { onInterval = fn; return 1; },
+    clearInterval: () => { onInterval = null; },
+    fetchImpl: (url) => {
+      if (String(url).startsWith('/plugins/subagent-board/state')) return jsonResponse(initial);
+      if (url === '/plugins/subagent-board/models/refresh') {
+        refreshCalls += 1;
+        return jsonResponse({ ok: true, provider: makeWbProvider() });
+      }
+      if (url === '/plugins/subagent-board/models/authorize') {
+        authorizeCalls += 1;
+        return jsonResponse({ ok: true, added: [{ provider: 'workbuddy', model: 'w2' }] });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  await tick();
+  m.render();
+  assert.ok(onInterval, 'expected polling interval');
+  onInterval();
+  await tick();
+  await tick();
+  assert.equal(refreshCalls, 1, 'stale catalog triggers one automatic refresh');
+  assert.equal(authorizeCalls, 0, 'automatic refresh must never authorize models');
+  m.cleanups.forEach((fn) => fn());
+});
+
+test('rendered wb row: manual click during an in-flight silent auto-refresh is queued, not dropped', async () => {
+  const initial = makeBoardState({ catalogStale: true });
+  let onInterval = null;
+  let releaseSilent = null;
+  let markSilentStarted;
+  const silentStartedPromise = new Promise((resolve) => { markSilentStarted = resolve; });
+  const doc = {
+    visibilityState: 'visible',
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  let refreshCalls = 0;
+  let authorizeCalls = 0;
+  const m = mountBoard({
+    document: doc,
+    setInterval: (fn) => { onInterval = fn; return 1; },
+    clearInterval: () => { onInterval = null; },
+    fetchImpl: (url) => {
+      if (String(url).startsWith('/plugins/subagent-board/state')) return jsonResponse(initial);
+      if (url === '/plugins/subagent-board/models/refresh') {
+        refreshCalls += 1;
+        if (refreshCalls === 1) {
+          markSilentStarted();
+          return new Promise((resolve) => {
+            releaseSilent = () => resolve(jsonResponse({ ok: true, provider: makeWbProvider() }));
+          });
+        }
+        return jsonResponse({ ok: true, provider: makeWbProvider() });
+      }
+      if (url === '/plugins/subagent-board/models/authorize') {
+        authorizeCalls += 1;
+        return jsonResponse({ ok: true, added: [{ provider: 'workbuddy', model: 'w2' }], changed: true });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  await tick();
+  m.render();
+  onInterval();
+  await silentStartedPromise;
+  await tick();
+  assert.equal(refreshCalls, 1, 'silent refresh is running');
+  assert.equal(authorizeCalls, 0, 'silent refresh has not authorized');
+
+  // Click manual Update models while silent refresh is still pending.
+  m.render().button('Update models').onClick();
+  await tick();
+  assert.equal(refreshCalls, 1, 'queued manual run waits for silent run to finish');
+  assert.ok(m.render().button('Updating…'), 'button shows loading state for queued manual run');
+  assert.equal(m.render().button('Updating…').disabled, true);
+
+  releaseSilent();
+  await tick();
+  await tick();
+  await tick();
+  await tick();
+  m.render();
+  assert.equal(refreshCalls, 2, 'queued manual run performs its own refresh after silent finishes');
+  assert.equal(authorizeCalls, 1, 'authorize runs once (manual only), never for the silent part');
+  const authIdx = m.calls.findIndex((c) => c.url === '/plugins/subagent-board/models/authorize');
+  const refreshIdxs = m.calls.map((c, i) => (c.url === '/plugins/subagent-board/models/refresh' ? i : -1)).filter((i) => i >= 0);
+  assert.ok(refreshIdxs[1] > refreshIdxs[0] && authIdx > refreshIdxs[1], 'order: silent refresh -> manual refresh -> authorize');
+  assert.ok(m.render().has('Updated · authorized 1 new model'), 'manual feedback is displayed after queued run');
+  m.cleanups.forEach((fn) => fn());
+});
+
+test('rendered wb row: timeout timer abort reports a readable timeout error and allows retry', async () => {
+  const initial = makeBoardState();
+  const timers = [];
+  let refreshCalls = 0;
+  const m = mountBoard({
+    setTimeout: (fn) => { timers.push(fn); return timers.length; },
+    clearTimeout: () => {},
+    fetchImpl: (url, init) => {
+      if (String(url).startsWith('/plugins/subagent-board/state')) return jsonResponse(initial);
+      if (url === '/plugins/subagent-board/models/refresh') {
+        refreshCalls += 1;
+        if (refreshCalls === 1) {
+          return new Promise((_resolve, reject) => {
+            init.signal.addEventListener('abort', () => {
+              // Match real fetch: rejects with a standard AbortError on abort().
+              reject(Object.assign(new Error('This operation was aborted'), { name: 'AbortError' }));
+            }, { once: true });
+          });
+        }
+        return jsonResponse({ ok: true, provider: makeWbProvider() });
+      }
+      if (url === '/plugins/subagent-board/models/authorize') {
+        return jsonResponse({ ok: true, added: [], changed: false });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  await tick();
+  m.render().button('Update models').onClick();
+  await tick();
+  assert.ok(timers.length >= 1, 'expected a refresh timeout timer');
+
+  timers[0]();
+  await tick();
+  await tick();
+  assert.ok(m.render().has('Update failed: Request timed out'), 'timeout abort reports a readable timeout message, not generic network error');
+  assert.equal(m.render().button('Update models').disabled, false, 'button is retryable after timeout');
+
+  m.render().button('Update models').onClick();
+  await tick();
+  await tick();
+  await tick();
+  await tick();
+  assert.equal(refreshCalls, 2);
+  assert.ok(m.render().has('Updated · no new models'), 'retry after timeout succeeds');
+  m.cleanups.forEach((fn) => fn());
+});
+
+test('rendered wb row: late settlement after hide-abort cannot clear a newer run in-flight lock', async () => {
+  const initial = makeBoardState();
+  let onVisibility = null;
+  const doc = {
+    visibilityState: 'visible',
+    addEventListener(name, fn) { if (name === 'visibilitychange') onVisibility = fn; },
+    removeEventListener(name, fn) { if (name === 'visibilitychange' && fn === onVisibility) onVisibility = null; },
+  };
+  let releaseRunA;
+  let markRunAStarted;
+  const runAStarted = new Promise((resolve) => { markRunAStarted = resolve; });
+  let refreshCalls = 0;
+  let authorizeCalls = 0;
+  const m = mountBoard({
+    document: doc,
+    fetchImpl: (url, init) => {
+      if (String(url).startsWith('/plugins/subagent-board/state')) return jsonResponse(initial);
+      if (init && init.signal && init.signal.aborted) {
+        return Promise.reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+      }
+      if (url === '/plugins/subagent-board/models/refresh') {
+        refreshCalls += 1;
+        if (refreshCalls === 1) {
+          markRunAStarted();
+          // Transport ignores abort: run A stays pending across hide + show + run B start.
+          return new Promise((resolve) => {
+            releaseRunA = () => resolve(jsonResponse({ ok: true, provider: makeWbProvider() }));
+          });
+        }
+        // Run B stays pending until aborted on unmount cleanup.
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          }, { once: true });
+        });
+      }
+      if (url === '/plugins/subagent-board/models/authorize') {
+        authorizeCalls += 1;
+        return jsonResponse({ ok: true, added: [], changed: false });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  await tick();
+  m.render().button('Update models').onClick();
+  await runAStarted;
+
+  // Hide aborts run A (transport ignores it), then show and start run B.
+  doc.visibilityState = 'hidden';
+  onVisibility();
+  await tick();
+  doc.visibilityState = 'visible';
+  onVisibility();
+  await tick();
+  m.render().button('Update models').onClick();
+  await tick();
+  assert.equal(refreshCalls, 2, 'run B started after run A was hidden-aborted');
+
+  // Run A settles late with an aborted controller: it must neither authorize nor unlock run B.
+  releaseRunA();
+  await tick();
+  await tick();
+  await tick();
+  assert.equal(authorizeCalls, 0, 'aborted run A must not continue into authorize with an aborted signal');
+  const pendingBtn = m.render().button('Updating…');
+  assert.ok(pendingBtn, 'run B is still shown as in-flight');
+  pendingBtn.onClick();
+  await tick();
+  assert.equal(refreshCalls, 2, 'late settlement of run A must not clear run B in-flight lock');
+  m.cleanups.forEach((fn) => fn());
+});

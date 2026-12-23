@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-subagent-board",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Switch agy, Codex, WorkBuddy and OpenCode subagent models and efforts, and monitor OpenCode Go, agy, Codex and WorkBuddy quotas in DeepSeek Harness.",
   "author": "niuniu668",
   "license": "MIT",

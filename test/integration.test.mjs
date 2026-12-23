@@ -179,8 +179,10 @@ test('Host routes: state, prefs persistence, codex atomic update, refresh, valid
   const ctx = fakeCtx();
   apply(ctx, { homeDir: home, quotaService: quota });
 
-  assert.equal(ctx.routes.length, 3);
+  assert.equal(ctx.routes.length, 5);
   assert.deepEqual(ctx.routes.map((r) => r.path).sort(), [
+    `${BOARD_ROUTE_PREFIX}/models/authorize`,
+    `${BOARD_ROUTE_PREFIX}/models/refresh`,
     `${BOARD_ROUTE_PREFIX}/prefs`,
     `${BOARD_ROUTE_PREFIX}/refresh`,
     `${BOARD_ROUTE_PREFIX}/state`,

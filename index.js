@@ -34,8 +34,22 @@ import { createQuotaService, QUOTA_PROVIDER_IDS } from './lib/quotas.js';
 import { createOpencodeCatalog, mergeEnvCaseInsensitive, parseOpencodeModelsOutput, OPENCODE_PROVIDER_ID } from './lib/opencode.js';
 
 export const PACKAGE_NAME = '@local/dsh-subagent-board';
-export const PACKAGE_VERSION = '0.3.0';
+export const PACKAGE_VERSION = '0.4.0';
 export const BOARD_ROUTE_PREFIX = '/plugins/subagent-board';
+/**
+ * `dsh-connect-workbuddy`'s models/refresh route is registered without
+ * `auth: 'anonymous'`, so the Host WebServer's authorize hook challenges it
+ * (401 without a browser session). The Web client must call it same-origin
+ * instead; never forge a cookie here.
+ */
+const WB_UPSTREAM_MODELS_REFRESH_ROUTE = '/plugins/dsh-connect-workbuddy/models/refresh?region=cn';
+const WB_UPSTREAM_BROWSER_HINT = Object.freeze({
+  browserRoute: WB_UPSTREAM_MODELS_REFRESH_ROUTE,
+  browserMethod: 'POST',
+});
+const WB_UPSTREAM_REFRESH_NOTE = 'Upstream model discovery requires browser authentication; call browserRoute from the Web client';
+const DEFAULT_WB_UPSTREAM_REFRESH_TIMEOUT_MS = 20_000;
+const SUBAGENT_MODEL_SELECTION_ENTRY_NAME = '@deepseek-ai/dsh-tool-subagent/model-selection-settings';
 
 class BoardHttpError extends Error {
   constructor(status, code, message) {
@@ -156,7 +170,81 @@ const DEFAULT_AGY_MODELS_CACHE_TTL_MS = 300_000;
 const DEFAULT_AGY_MODELS_RETRY_COOLDOWN_MS = 30_000;
 const DEFAULT_AGY_MODELS_TIMEOUT_MS = 20_000;
 const DEFAULT_AGY_MODELS_WAIT_MS = 50;
+const DEFAULT_CATALOG_STALE_MS = 15 * 60_000;
 const AGY_MODELS_STDOUT_LIMIT_BYTES = 256 * 1024;
+const CATALOG_SOURCE_VALUES = Object.freeze(['live', 'cache', 'last-good', 'static', 'fallback']);
+const CATALOG_SOURCE_SET = new Set(CATALOG_SOURCE_VALUES);
+
+function toIsoTimestampOrNull(value) {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const ms = Date.parse(trimmed);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  }
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return new Date(value).toISOString();
+  }
+  return null;
+}
+
+function isCatalogTimestampStale(iso, nowValue = Date.now(), staleMs = DEFAULT_CATALOG_STALE_MS) {
+  if (!iso) return true;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return true;
+  return (nowValue - ms) > staleMs;
+}
+
+function withCatalogMeta(provider, { source, updatedAt = null, error, now = Date.now(), staleMs = DEFAULT_CATALOG_STALE_MS } = {}) {
+  if (!isObject(provider)) return provider;
+  const catalogSource = CATALOG_SOURCE_SET.has(source) ? source : 'static';
+  const catalogUpdatedAt = catalogSource === 'static' ? null : toIsoTimestampOrNull(updatedAt);
+  const catalogStale = (catalogSource === 'last-good' || catalogSource === 'static' || catalogSource === 'fallback')
+    ? true
+    : isCatalogTimestampStale(catalogUpdatedAt, now, staleMs);
+  const catalogError = typeof error === 'string' && error.trim()
+    ? safeMessage({ message: error }, 'Catalog unavailable')
+    : undefined;
+  const out = {
+    ...provider,
+    catalogSource,
+    catalogUpdatedAt,
+    catalogStale,
+  };
+  if (catalogError) out.catalogError = catalogError;
+  else delete out.catalogError;
+  return out;
+}
+
+function stampCatalogMeta(catalog, metaByProvider, nowValue = Date.now()) {
+  if (!isObject(catalog) || !isObject(catalog.providers)) return catalog;
+  const nextProviders = { ...catalog.providers };
+  for (const id of PROVIDER_IDS) {
+    if (!isObject(nextProviders[id])) continue;
+    const meta = metaByProvider && metaByProvider[id];
+    if (meta) {
+      nextProviders[id] = withCatalogMeta(nextProviders[id], { ...meta, now: nowValue });
+    } else if (!CATALOG_SOURCE_SET.has(nextProviders[id].catalogSource)) {
+      nextProviders[id] = withCatalogMeta(nextProviders[id], { source: 'static', updatedAt: null, now: nowValue });
+    }
+  }
+  return { ...catalog, providers: nextProviders };
+}
+
+function extractCatalogMeta(catalog) {
+  const out = {};
+  if (!isObject(catalog) || !isObject(catalog.providers)) return out;
+  for (const id of PROVIDER_IDS) {
+    const prov = catalog.providers[id];
+    if (!isObject(prov) || !CATALOG_SOURCE_SET.has(prov.catalogSource)) continue;
+    out[id] = {
+      source: prov.catalogSource,
+      updatedAt: prov.catalogUpdatedAt ?? null,
+      ...(typeof prov.catalogError === 'string' && prov.catalogError ? { error: prov.catalogError } : {}),
+    };
+  }
+  return out;
+}
 const EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const AGY_EFFORT_SUFFIXES = [...EFFORT_ORDER].sort((a, b) => b.length - a.length || a.localeCompare(b));
 const DSH_AGY_LINK_FALLBACK_MARKERS = [
@@ -589,7 +677,7 @@ function normalizeDiscoveredCatalog(raw, baseCatalog = CATALOG, { allowedWorkbud
   return { catalog: base, hasLiveData };
 }
 
-async function queryLlmProvider(llmClient, llmProviderId, signal, timeoutMs, { allowedModelIds = null } = {}) {
+async function queryLlmProvider(llmClient, llmProviderId, signal, timeoutMs, { allowedModelIds = null, resolveInfo = true } = {}) {
   const listed = await withTimeout(
     Promise.resolve().then(() => llmClient.listModels(llmProviderId)),
     timeoutMs,
@@ -608,7 +696,7 @@ async function queryLlmProvider(llmClient, llmProviderId, signal, timeoutMs, { a
   }
   if (validItems.length === 0) return null;
 
-  if (typeof llmClient.resolveModelInfo !== 'function') {
+  if (!resolveInfo || typeof llmClient.resolveModelInfo !== 'function') {
     return validItems;
   }
 
@@ -636,6 +724,36 @@ async function queryLlmProvider(llmClient, llmProviderId, signal, timeoutMs, { a
       ...(resolvedReasoning.efforts ? { reasoning: resolved.reasoning } : listReasoning.efforts ? { reasoning: item.reasoning } : {}),
     };
   });
+}
+
+/**
+ * Build the public `wb` provider view (models, efforts, defaultPrefs, and
+ * catalog metadata) from already-intersected `llm.listModels('workbuddy')`
+ * records. Shared by normal catalog discovery and the explicit refresh route
+ * so both paths stay in lockstep.
+ */
+function buildWorkbuddyProviderFromDiscovered(models, allowedWbIds, nowValue = Date.now()) {
+  if (!Array.isArray(models) || models.length === 0) return null;
+  const built = buildProviderFromDiscovered('wb', { models, replaceModels: true }, publicCatalog(CATALOG).providers.wb, {
+    replaceModels: true,
+    allowedModelIds: allowedWbIds,
+  });
+  if (!built) return null;
+  return withCatalogMeta(built, {
+    source: 'live',
+    updatedAt: nowValue,
+    now: nowValue,
+  });
+}
+
+async function discoverWorkbuddyFromLlm(llmClient, allowedWbIds, signal, timeoutMs, nowValue = Date.now()) {
+  const models = await queryLlmProvider(llmClient, 'workbuddy', signal, timeoutMs, {
+    allowedModelIds: allowedWbIds,
+  });
+  if (!models || models.length === 0) return null;
+  const provider = buildWorkbuddyProviderFromDiscovered(models, allowedWbIds, nowValue);
+  if (!provider) return null;
+  return { models, provider };
 }
 
 function splitAgyEffortSuffix(slug) {
@@ -978,10 +1096,8 @@ async function discoverFromLlm(resolveLlm, { signal, timeoutMs, allowedWorkbuddy
   const tasks = [];
   if (!registeredSet || registeredSet.has('workbuddy')) {
     tasks.push(
-      queryLlmProvider(llmClient, 'workbuddy', signal, timeoutMs, {
-        allowedModelIds: allowedWorkbuddyIds,
-      }).then((models) =>
-        models ? ['wb', { models, replaceModels: true }] : null,
+      discoverWorkbuddyFromLlm(llmClient, allowedWorkbuddyIds, signal, timeoutMs).then((hit) =>
+        hit ? ['wb', { models: hit.models, replaceModels: true }] : null,
       ),
     );
   }
@@ -1323,6 +1439,7 @@ export function createBoard(boardOptions = {}) {
     discoverCatalog,
     llm,
     subagentModelSelection,
+    configEditor,
     allowedWorkbuddyModels,
     discoveryTimeoutMs = DEFAULT_DISCOVERY_TIMEOUT_MS,
     agyCliEnabled,
@@ -1348,6 +1465,8 @@ export function createBoard(boardOptions = {}) {
     opencodeSpawnImpl,
     resolveModelInfo,
     opencodeModelInfoTimeoutMs = DEFAULT_DISCOVERY_TIMEOUT_MS,
+    runWbUpstreamRefresh,
+    wbUpstreamRefreshTimeoutMs = DEFAULT_WB_UPSTREAM_REFRESH_TIMEOUT_MS,
     now = Date.now,
   } = boardOptions;
 
@@ -1373,6 +1492,10 @@ export function createBoard(boardOptions = {}) {
   const opencodeInfoTimeoutMs = Number.isFinite(opencodeModelInfoTimeoutMs) && opencodeModelInfoTimeoutMs > 0
     ? opencodeModelInfoTimeoutMs
     : DEFAULT_DISCOVERY_TIMEOUT_MS;
+  const wbUpstreamTimeoutMs = Number.isFinite(wbUpstreamRefreshTimeoutMs) && wbUpstreamRefreshTimeoutMs > 0
+    ? wbUpstreamRefreshTimeoutMs
+    : DEFAULT_WB_UPSTREAM_REFRESH_TIMEOUT_MS;
+  const wbUpstreamRunner = typeof runWbUpstreamRefresh === 'function' ? runWbUpstreamRefresh : null;
   const nowMs = typeof now === 'function' ? now : Date.now;
 
   const hasIsolationOverrides = Object.hasOwn(boardOptions, 'homeDir')
@@ -1459,6 +1582,7 @@ export function createBoard(boardOptions = {}) {
   const agyCliCache = {
     models: null,
     updatedAt: 0,
+    successSeq: 0,
     lastAttemptAt: 0,
     lastError: null,
     inFlight: null,
@@ -1474,6 +1598,7 @@ export function createBoard(boardOptions = {}) {
     }) : null);
 
   let lastGoodCatalog = null;
+  let lastGoodCatalogMeta = {};
   let inFlightDiscovery = null;
   let disposed = false;
 
@@ -1512,6 +1637,7 @@ export function createBoard(boardOptions = {}) {
         if (folded.length > 0) {
           agyCliCache.models = folded;
           agyCliCache.updatedAt = nowMs();
+          agyCliCache.successSeq += 1;
           agyCliCache.lastError = null;
           return folded;
         }
@@ -1580,8 +1706,9 @@ export function createBoard(boardOptions = {}) {
 
   async function resolveOpencodeProvider({ force = false } = {}) {
     const staticOpencode = publicCatalog(CATALOG).providers[OPENCODE_PROVIDER_ID];
+    const nowValue = nowMs();
     if (disposed || !opencodeCatalogService) {
-      return staticOpencode;
+      return withCatalogMeta(staticOpencode, { source: 'static', updatedAt: null, now: nowValue });
     }
     const opencodeBudgetMs = Number.isFinite(opencodeTimeoutMs) && opencodeTimeoutMs > 0
       ? opencodeTimeoutMs
@@ -1591,8 +1718,17 @@ export function createBoard(boardOptions = {}) {
         Promise.resolve().then(() => opencodeCatalogService.getCatalog({ force })),
         opencodeBudgetMs,
       );
+      const afterNow = nowMs();
       if (disposed) {
-        return lastGoodOpencodeProvider ? structuredClone(lastGoodOpencodeProvider) : staticOpencode;
+        if (lastGoodOpencodeProvider) {
+          const prev = structuredClone(lastGoodOpencodeProvider);
+          return withCatalogMeta(prev, {
+            source: 'last-good',
+            updatedAt: prev.catalogUpdatedAt ?? prev.updatedAt ?? null,
+            now: afterNow,
+          });
+        }
+        return withCatalogMeta(staticOpencode, { source: 'static', updatedAt: null, now: afterNow });
       }
       if (isObject(raw) && Array.isArray(raw.models) && raw.models.length > 0) {
         const enrichedModels = await resolveOpencodeModelContext(raw.models, {
@@ -1601,7 +1737,15 @@ export function createBoard(boardOptions = {}) {
           timeoutMs: opencodeInfoTimeoutMs,
         });
         if (disposed) {
-          return lastGoodOpencodeProvider ? structuredClone(lastGoodOpencodeProvider) : staticOpencode;
+          if (lastGoodOpencodeProvider) {
+            const prev = structuredClone(lastGoodOpencodeProvider);
+            return withCatalogMeta(prev, {
+              source: 'last-good',
+              updatedAt: prev.catalogUpdatedAt ?? prev.updatedAt ?? null,
+              now: nowMs(),
+            });
+          }
+          return withCatalogMeta(staticOpencode, { source: 'static', updatedAt: null, now: nowMs() });
         }
         const hasAnyEfforts = enrichedModels.some(
           (m) => isObject(m) && Array.isArray(m.efforts) && m.efforts.some((e) => typeof e === 'string' && e.trim()),
@@ -1622,45 +1766,208 @@ export function createBoard(boardOptions = {}) {
           const metaError = typeof raw.error === 'string' && raw.error.trim()
             ? safeMessage({ message: raw.error }, 'OpenCode catalog error')
             : undefined;
-          const enriched = {
+          const legacySource = typeof raw.source === 'string' ? raw.source : undefined;
+          const legacyUpdatedAt = raw.updatedAt === null || typeof raw.updatedAt === 'string'
+            ? raw.updatedAt
+            : undefined;
+          const mappedSource = (legacySource === 'fallback' || metaError)
+            ? 'last-good'
+            : (legacySource === 'cache'
+              ? 'cache'
+              : (legacySource === 'cli'
+                ? 'live'
+                : (legacySource === 'static' ? 'static' : 'fallback')));
+          const mappedUpdatedAt = mappedSource === 'static'
+            ? null
+            : (legacyUpdatedAt !== undefined
+              ? legacyUpdatedAt
+              : (mappedSource === 'live' ? new Date(nowMs()).toISOString() : null));
+          const enriched = withCatalogMeta({
             ...normalized,
-            ...(typeof raw.source === 'string' ? { source: raw.source } : {}),
-            ...(raw.updatedAt === null || typeof raw.updatedAt === 'string' ? { updatedAt: raw.updatedAt } : {}),
+            ...(legacySource !== undefined ? { source: legacySource } : {}),
+            ...(legacyUpdatedAt !== undefined ? { updatedAt: legacyUpdatedAt } : {}),
             ...(metaError ? { error: metaError } : {}),
-          };
+          }, {
+            source: mappedSource,
+            updatedAt: mappedUpdatedAt,
+            error: metaError,
+            now: nowMs(),
+          });
           lastGoodOpencodeProvider = structuredClone(enriched);
           return enriched;
         }
       }
-      const fallback = lastGoodOpencodeProvider ? structuredClone(lastGoodOpencodeProvider) : staticOpencode;
       const errText = isObject(raw) && typeof raw.error === 'string' && raw.error.trim()
         ? safeMessage({ message: raw.error }, 'OpenCode catalog unavailable')
         : undefined;
-      return errText ? { ...fallback, error: errText, source: 'fallback' } : fallback;
+      if (lastGoodOpencodeProvider) {
+        const fallback = structuredClone(lastGoodOpencodeProvider);
+        return withCatalogMeta(
+          errText ? { ...fallback, error: errText, source: 'fallback' } : fallback,
+          {
+            source: 'last-good',
+            updatedAt: fallback.catalogUpdatedAt ?? fallback.updatedAt ?? null,
+            error: errText,
+            now: nowMs(),
+          },
+        );
+      }
+      return withCatalogMeta(
+        errText ? { ...staticOpencode, error: errText, source: 'fallback' } : staticOpencode,
+        {
+          source: 'static',
+          updatedAt: null,
+          error: errText,
+          now: nowMs(),
+        },
+      );
     } catch (err) {
-      const fallback = lastGoodOpencodeProvider ? structuredClone(lastGoodOpencodeProvider) : staticOpencode;
-      return { ...fallback, error: safeMessage(err, 'OpenCode catalog failed'), source: 'fallback' };
+      const errText = safeMessage(err, 'OpenCode catalog failed');
+      if (lastGoodOpencodeProvider) {
+        const fallback = structuredClone(lastGoodOpencodeProvider);
+        return withCatalogMeta(
+          { ...fallback, error: errText, source: 'fallback' },
+          {
+            source: 'last-good',
+            updatedAt: fallback.catalogUpdatedAt ?? fallback.updatedAt ?? null,
+            error: errText,
+            now: nowMs(),
+          },
+        );
+      }
+      return withCatalogMeta(
+        { ...staticOpencode, error: errText, source: 'fallback' },
+        {
+          source: 'static',
+          updatedAt: null,
+          error: errText,
+          now: nowMs(),
+        },
+      );
     }
   }
 
   async function attachOpencode(baseCatalog, opencodePromise) {
-    if (!opencodePromise) return baseCatalog;
+    if (!opencodePromise) {
+      return stampCatalogMeta(baseCatalog, {}, nowMs());
+    }
     const opencodeProv = await opencodePromise;
-    if (!opencodeProv) return baseCatalog;
-    return {
+    if (!opencodeProv) {
+      return stampCatalogMeta(baseCatalog, {}, nowMs());
+    }
+    return stampCatalogMeta({
       ...baseCatalog,
       providers: {
         ...baseCatalog.providers,
         [OPENCODE_PROVIDER_ID]: opencodeProv,
       },
-    };
+    }, {}, nowMs());
+  }
+
+  function agyCliCatalogMeta() {
+    const updatedIso = agyCliCache.updatedAt > 0 ? new Date(agyCliCache.updatedAt).toISOString() : null;
+    if (agyCliCache.lastError) {
+      return { source: 'last-good', updatedAt: updatedIso, error: agyCliCache.lastError };
+    }
+    return { source: 'cache', updatedAt: updatedIso };
+  }
+
+  function buildNonOpencodeMeta({
+    rawProviders,
+    mergedCatalog,
+    usedLastGoodBase,
+    cliModelsNow,
+    agySeqBefore,
+    discoveryError,
+    nowValue,
+  }) {
+    const meta = {};
+    const nowIso = new Date(nowValue).toISOString();
+
+    // agy
+    if (cliModelsNow) {
+      const refreshedNow = agyCliCache.successSeq > agySeqBefore && !agyCliCache.lastError;
+      if (refreshedNow) {
+        meta.agy = { source: 'live', updatedAt: new Date(agyCliCache.updatedAt).toISOString() };
+      } else {
+        meta.agy = agyCliCatalogMeta();
+      }
+    } else if (rawProviders && isObject(rawProviders.agy) && mergedCatalog && mergedCatalog.providers.agy) {
+      const replaceAgy = typeof rawProviders.agy.replaceModels === 'boolean' ? rawProviders.agy.replaceModels : false;
+      meta.agy = {
+        source: replaceAgy ? 'live' : 'fallback',
+        updatedAt: nowIso,
+        ...(agyCliCache.lastError ? { error: agyCliCache.lastError } : {}),
+      };
+    } else if (usedLastGoodBase && lastGoodCatalogMeta.agy && lastGoodCatalogMeta.agy.source !== 'static') {
+      meta.agy = {
+        source: 'last-good',
+        updatedAt: lastGoodCatalogMeta.agy.updatedAt ?? null,
+        ...(agyCliCache.lastError
+          ? { error: agyCliCache.lastError }
+          : (discoveryError ? { error: discoveryError } : {})),
+      };
+    } else {
+      meta.agy = {
+        source: 'static',
+        updatedAt: null,
+        ...(agyCliCache.lastError
+          ? { error: agyCliCache.lastError }
+          : (discoveryError ? { error: discoveryError } : {})),
+      };
+    }
+
+    // codex
+    if (rawProviders && isObject(rawProviders.codex) && mergedCatalog && mergedCatalog.providers.codex) {
+      const replaceCodex = typeof rawProviders.codex.replaceModels === 'boolean' ? rawProviders.codex.replaceModels : false;
+      meta.codex = {
+        source: replaceCodex ? 'live' : 'fallback',
+        updatedAt: nowIso,
+      };
+    } else if (usedLastGoodBase && lastGoodCatalogMeta.codex && lastGoodCatalogMeta.codex.source !== 'static') {
+      meta.codex = {
+        source: 'last-good',
+        updatedAt: lastGoodCatalogMeta.codex.updatedAt ?? null,
+        ...(discoveryError ? { error: discoveryError } : {}),
+      };
+    } else {
+      meta.codex = {
+        source: 'static',
+        updatedAt: null,
+        ...(discoveryError ? { error: discoveryError } : {}),
+      };
+    }
+
+    // wb
+    if (rawProviders && isObject(rawProviders.wb) && mergedCatalog && mergedCatalog.providers.wb) {
+      const replaceWb = typeof rawProviders.wb.replaceModels === 'boolean' ? rawProviders.wb.replaceModels : true;
+      meta.wb = {
+        source: replaceWb ? 'live' : 'fallback',
+        updatedAt: nowIso,
+      };
+    } else if (usedLastGoodBase && lastGoodCatalogMeta.wb && lastGoodCatalogMeta.wb.source !== 'static') {
+      meta.wb = {
+        source: 'last-good',
+        updatedAt: lastGoodCatalogMeta.wb.updatedAt ?? null,
+        ...(discoveryError ? { error: discoveryError } : {}),
+      };
+    } else {
+      meta.wb = {
+        source: 'static',
+        updatedAt: null,
+        ...(discoveryError ? { error: discoveryError } : {}),
+      };
+    }
+
+    return meta;
   }
 
   async function resolveEffectiveCatalog({ force = false, skipAgyCli = false } = {}) {
     if (disposed) {
-      return publicCatalog(CATALOG);
+      return stampCatalogMeta(publicCatalog(CATALOG), {}, nowMs());
     }
     const opencodePromise = opencodeCatalogService ? resolveOpencodeProvider({ force }) : null;
+    const agySeqBefore = agyCliCache.successSeq;
     if (useAgyCli && !skipAgyCli) {
       const cliTask = triggerAgyCliRefresh({ force });
       if (cliTask && (!agyCliCache.models || force || (nowMs() - agyCliCache.updatedAt) >= agyTtlMs)) {
@@ -1668,20 +1975,29 @@ export function createBoard(boardOptions = {}) {
       }
     }
     if (disposed) {
-      return publicCatalog(CATALOG);
+      return stampCatalogMeta(publicCatalog(CATALOG), {}, nowMs());
     }
 
     const hasCliModels = useAgyCli && Array.isArray(agyCliCache.models) && agyCliCache.models.length > 0;
     if (!discoverFn && !hasCliModels) {
+      const staticMeta = {
+        agy: {
+          source: 'static',
+          updatedAt: null,
+          ...(agyCliCache.lastError ? { error: agyCliCache.lastError } : {}),
+        },
+        codex: { source: 'static', updatedAt: null },
+        wb: { source: 'static', updatedAt: null },
+      };
       if (allowedWorkbuddyModels === undefined && subagentModelSelection === undefined) {
-        return attachOpencode(publicCatalog(CATALOG), opencodePromise);
+        return attachOpencode(stampCatalogMeta(publicCatalog(CATALOG), staticMeta, nowMs()), opencodePromise);
       }
       const allowedWbIds = await resolveAllowedWorkbuddyIds({
         allowedWorkbuddyModels,
         subagentModelSelection,
         timeoutMs,
       });
-      return attachOpencode(resolveFallbackCatalog(null, allowedWbIds), opencodePromise);
+      return attachOpencode(stampCatalogMeta(resolveFallbackCatalog(null, allowedWbIds), staticMeta, nowMs()), opencodePromise);
     }
     if (inFlightDiscovery && !hasCliModels) {
       return attachOpencode(await inFlightDiscovery, opencodePromise);
@@ -1696,6 +2012,7 @@ export function createBoard(boardOptions = {}) {
         signal: controller.signal,
       });
       let rawProviders = null;
+      let discoveryError = null;
       if (discoverFn) {
         try {
           const raw = await withTimeout(
@@ -1710,13 +2027,24 @@ export function createBoard(boardOptions = {}) {
             controller.signal,
           );
           if (disposed) {
-            return resolveFallbackCatalog(lastGoodCatalog, allowedWbIds);
+            const fallbackCat = resolveFallbackCatalog(lastGoodCatalog, allowedWbIds);
+            const fallbackMeta = buildNonOpencodeMeta({
+              rawProviders: null,
+              mergedCatalog: fallbackCat,
+              usedLastGoodBase: Boolean(lastGoodCatalog),
+              cliModelsNow: null,
+              agySeqBefore,
+              discoveryError: 'Catalog discovery aborted',
+              nowValue: nowMs(),
+            });
+            return stampCatalogMeta(fallbackCat, fallbackMeta, nowMs());
           }
           if (isObject(raw)) {
             const inner = isObject(raw.providers) ? raw.providers : raw;
             if (isObject(inner)) rawProviders = { ...inner };
           }
-        } catch {
+        } catch (err) {
+          discoveryError = safeMessage(err, 'Catalog discovery failed');
           if (!controller.signal.aborted) {
             try { controller.abort(); } catch { /* ignore */ }
           }
@@ -1727,8 +2055,10 @@ export function createBoard(boardOptions = {}) {
       const cliModelsNow = useAgyCli && Array.isArray(agyCliCache.models) && agyCliCache.models.length > 0
         ? agyCliCache.models
         : null;
+      const nowValue = nowMs();
 
       if (cliModelsNow) {
+        const usedLastGoodBase = !rawProviders && Boolean(lastGoodCatalog);
         const baseForMerge = rawProviders
           ? CATALOG
           : resolveFallbackCatalog(lastGoodCatalog, allowedWbIds);
@@ -1743,8 +2073,32 @@ export function createBoard(boardOptions = {}) {
         });
         if (hasLiveData) {
           const filteredCatalog = filterCatalogWorkbuddy(catalog, allowedWbIds) || catalog;
+          const validRawProviders = rawProviders ? { ...rawProviders } : null;
+          if (validRawProviders) {
+            const checkBase = publicCatalog(CATALOG);
+            for (const id of ['codex', 'wb']) {
+              if (!isObject(validRawProviders[id])) continue;
+              const rep = typeof validRawProviders[id].replaceModels === 'boolean' ? validRawProviders[id].replaceModels : id === 'wb';
+              const built = buildProviderFromDiscovered(id, validRawProviders[id], checkBase.providers[id], {
+                replaceModels: rep,
+                allowedModelIds: id === 'wb' ? allowedWbIds : null,
+              });
+              if (!built) delete validRawProviders[id];
+            }
+          }
+          const meta = buildNonOpencodeMeta({
+            rawProviders: validRawProviders,
+            mergedCatalog: filteredCatalog,
+            usedLastGoodBase,
+            cliModelsNow,
+            agySeqBefore,
+            discoveryError,
+            nowValue,
+          });
+          const stamped = stampCatalogMeta(filteredCatalog, meta, nowValue);
           lastGoodCatalog = structuredClone(filteredCatalog);
-          return filteredCatalog;
+          lastGoodCatalogMeta = extractCatalogMeta(stamped);
+          return stamped;
         }
       } else if (rawProviders) {
         const { catalog, hasLiveData } = normalizeDiscoveredCatalog({ providers: rawProviders }, CATALOG, {
@@ -1752,11 +2106,43 @@ export function createBoard(boardOptions = {}) {
         });
         if (hasLiveData) {
           const filteredCatalog = filterCatalogWorkbuddy(catalog, allowedWbIds) || catalog;
+          const validRawProviders = { ...rawProviders };
+          const checkBase = publicCatalog(CATALOG);
+          for (const id of ['agy', 'codex', 'wb']) {
+            if (!isObject(validRawProviders[id])) continue;
+            const rep = typeof validRawProviders[id].replaceModels === 'boolean' ? validRawProviders[id].replaceModels : id === 'wb';
+            const built = buildProviderFromDiscovered(id, validRawProviders[id], checkBase.providers[id], {
+              replaceModels: rep,
+              allowedModelIds: id === 'wb' ? allowedWbIds : null,
+            });
+            if (!built) delete validRawProviders[id];
+          }
+          const meta = buildNonOpencodeMeta({
+            rawProviders: validRawProviders,
+            mergedCatalog: filteredCatalog,
+            usedLastGoodBase: false,
+            cliModelsNow: null,
+            agySeqBefore,
+            discoveryError,
+            nowValue,
+          });
+          const stamped = stampCatalogMeta(filteredCatalog, meta, nowValue);
           lastGoodCatalog = structuredClone(filteredCatalog);
-          return filteredCatalog;
+          lastGoodCatalogMeta = extractCatalogMeta(stamped);
+          return stamped;
         }
       }
-      return resolveFallbackCatalog(lastGoodCatalog, allowedWbIds);
+      const fallbackCat = resolveFallbackCatalog(lastGoodCatalog, allowedWbIds);
+      const fallbackMeta = buildNonOpencodeMeta({
+        rawProviders: null,
+        mergedCatalog: fallbackCat,
+        usedLastGoodBase: Boolean(lastGoodCatalog),
+        cliModelsNow: null,
+        agySeqBefore,
+        discoveryError,
+        nowValue,
+      });
+      return stampCatalogMeta(fallbackCat, fallbackMeta, nowValue);
     })();
 
     const run = task.finally(() => {
@@ -2149,6 +2535,221 @@ export function createBoard(boardOptions = {}) {
     return quota.refresh(provider === undefined || provider === null ? {} : { provider });
   }
 
+  async function attemptWbUpstreamRefresh() {
+    if (!wbUpstreamRunner) {
+      // Verified from dsh-connect-workbuddy's route registration and the Host
+      // WebServer authorize hook: no anonymous Host seam exists.
+      return {
+        attempted: false,
+        accepted: false,
+        note: WB_UPSTREAM_REFRESH_NOTE,
+        ...WB_UPSTREAM_BROWSER_HINT,
+      };
+    }
+    try {
+      const result = await withTimeout(
+        Promise.resolve().then(() => wbUpstreamRunner({ timeoutMs: wbUpstreamTimeoutMs })),
+        wbUpstreamTimeoutMs,
+      );
+      const accepted = result === true || (isObject(result) && result.accepted === true);
+      const needsBrowser = isObject(result) && result.needsBrowser === true;
+      if (accepted) {
+        return { attempted: true, accepted: true, note: 'Upstream model catalog refreshed' };
+      }
+      return {
+        attempted: true,
+        accepted: false,
+        note: needsBrowser ? WB_UPSTREAM_REFRESH_NOTE : 'Upstream model catalog refresh was not accepted',
+        ...(needsBrowser ? WB_UPSTREAM_BROWSER_HINT : {}),
+      };
+    } catch {
+      // Never surface raw upstream responses or credentials in the response.
+      return {
+        attempted: true,
+        accepted: false,
+        note: 'Upstream model catalog refresh failed; showing current catalog',
+      };
+    }
+  }
+
+  /**
+   * Re-resolve only the `wb` catalog (llm.listModels('workbuddy') ∩
+   * subagentModelSelection.allowedRoutes()) after giving the upstream a chance
+   * to refresh. Other providers, quota, prefs, and the system prompt are untouched.
+   */
+  async function refreshWorkbuddyModels() {
+    const upstream = await attemptWbUpstreamRefresh();
+    const controller = new AbortController();
+    const allowedWbIds = await resolveAllowedWorkbuddyIds({
+      allowedWorkbuddyModels,
+      subagentModelSelection,
+      timeoutMs,
+      signal: controller.signal,
+    });
+    let provider = null;
+    let discoveryFailed = false;
+    try {
+      const llmClient = typeof llm === 'function' ? llm() : llm;
+      if (llmClient && typeof llmClient.listModels === 'function') {
+        const hit = await discoverWorkbuddyFromLlm(llmClient, allowedWbIds, controller.signal, timeoutMs, nowMs());
+        provider = hit ? hit.provider : null;
+      } else if (discoverFn) {
+        const raw = await withTimeout(
+          Promise.resolve().then(() => discoverFn({
+            baseCatalog: publicCatalog(CATALOG),
+            currentPrefs: store.get(),
+            signal: controller.signal,
+            timeoutMs,
+            allowedWorkbuddyIds: allowedWbIds,
+          })),
+          timeoutMs,
+          controller.signal,
+        );
+        const rawObj = isObject(raw) ? (isObject(raw.providers) ? raw.providers : raw) : null;
+        const rawWb = isObject(rawObj) ? rawObj.wb : null;
+        if (rawWb && Array.isArray(rawWb.models)) {
+          const replaceWb = typeof rawWb.replaceModels === 'boolean' ? rawWb.replaceModels : true;
+          const builtWb = buildProviderFromDiscovered('wb', rawWb, publicCatalog(CATALOG).providers.wb, {
+            replaceModels: replaceWb,
+            allowedModelIds: allowedWbIds,
+          });
+          if (builtWb) {
+            provider = withCatalogMeta(builtWb, {
+              source: replaceWb ? 'live' : 'fallback',
+              updatedAt: nowMs(),
+              now: nowMs(),
+            });
+          }
+        }
+      }
+    } catch {
+      // Never surface raw upstream/error text from the refresh route.
+      discoveryFailed = true;
+    }
+    if (!provider) {
+      const fallbackBase = lastGoodCatalog && isObject(lastGoodCatalog.providers) && isObject(lastGoodCatalog.providers.wb)
+        ? structuredClone(lastGoodCatalog.providers.wb)
+        : publicCatalog(CATALOG).providers.wb;
+      const filteredFallback = filterCatalogWorkbuddy({ providers: { wb: fallbackBase } }, allowedWbIds);
+      const wbFallback = filteredFallback ? filteredFallback.providers.wb : fallbackBase;
+      const prevMeta = lastGoodCatalogMeta.wb;
+      const useLastGood = Boolean(prevMeta && prevMeta.source !== 'static');
+      provider = withCatalogMeta(wbFallback, {
+        source: useLastGood ? 'last-good' : 'static',
+        updatedAt: useLastGood ? (prevMeta.updatedAt ?? null) : null,
+        error: discoveryFailed ? 'WorkBuddy catalog discovery failed' : undefined,
+        now: nowMs(),
+      });
+    } else if (!disposed) {
+      const baseCatalog = lastGoodCatalog || publicCatalog(CATALOG);
+      lastGoodCatalog = {
+        ...baseCatalog,
+        providers: {
+          ...baseCatalog.providers,
+          wb: structuredClone(provider),
+        },
+      };
+      lastGoodCatalogMeta = {
+        ...lastGoodCatalogMeta,
+        ...extractCatalogMeta({ providers: { wb: provider } }),
+      };
+    }
+    return { ok: true, provider: publicCatalog(provider), upstream };
+  }
+
+  /**
+   * Manual-only authorization: append real upstream WorkBuddy routes that are
+   * missing from `@deepseek-ai/dsh-tool-subagent/model-selection-settings`
+   * via DSH's configEditor. Never clears the allowlist or touches other rows.
+   * Calls are serialized per board so concurrent manual requests cannot race
+   * the pre-check against `editRow`, and the reported `added` always reflects
+   * what the locked `editRow` callback actually appended.
+   */
+  let authorizeChain = Promise.resolve();
+  function authorizeWorkbuddyModels() {
+    const run = authorizeChain.then(runAuthorizeWorkbuddyModels, runAuthorizeWorkbuddyModels);
+    authorizeChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  async function runAuthorizeWorkbuddyModels() {
+    const editor = typeof configEditor === 'function' ? configEditor() : configEditor;
+    if (!editor || typeof editor.editRow !== 'function'
+        || (typeof editor.configuration !== 'function' && typeof editor.entries !== 'function')) {
+      throw new BoardHttpError(501, 'AUTHORIZE_UNAVAILABLE', 'Configuration editor is unavailable');
+    }
+    let row = null;
+    try {
+      row = findModelSelectionConfigRow(editor);
+    } catch {
+      throw new BoardHttpError(500, 'AUTHORIZE_FAILED', 'Failed to read subagent model selection configuration');
+    }
+    if (!row) {
+      throw new BoardHttpError(501, 'AUTHORIZE_UNAVAILABLE', 'Subagent model selection settings are unavailable');
+    }
+
+    let upstreamIds;
+    try {
+      const llmClient = typeof llm === 'function' ? llm() : llm;
+      const listed = await queryLlmProvider(llmClient, 'workbuddy', undefined, timeoutMs, { resolveInfo: false });
+      upstreamIds = (listed || []).map((item) => item.id);
+    } catch {
+      throw new BoardHttpError(500, 'AUTHORIZE_FAILED', 'Failed to read WorkBuddy upstream model catalog');
+    }
+    if (upstreamIds.length === 0) {
+      throw new BoardHttpError(500, 'AUTHORIZE_FAILED', 'Failed to read WorkBuddy upstream model catalog');
+    }
+
+    const inherited = isObject(row.inherited) ? row.inherited : {};
+    const current = isObject(row.entry?.options?.config) ? row.entry.options.config
+      : (isObject(row.override) ? row.override : {});
+    const existingRoutes = extractAllowedModelRoutes({ ...inherited, ...current });
+    const existingWbIds = new Set(existingRoutes.filter((r) => r.provider === 'workbuddy').map((r) => r.model));
+    const missing = upstreamIds.filter((id) => !existingWbIds.has(id));
+    if (missing.length === 0) {
+      return {
+        ok: true,
+        added: [],
+        upstreamTotal: upstreamIds.length,
+        allowedTotal: existingWbIds.size,
+        changed: false,
+      };
+    }
+
+    let addedInWrite = [];
+    let allowedWbCount = existingWbIds.size;
+    try {
+      await editor.editRow(row.entry, (editCurrent, editInherited) => {
+        const baseConfig = isObject(editInherited) ? editInherited : {};
+        const ownConfig = isObject(editCurrent) ? editCurrent : {};
+        const routes = extractAllowedModelRoutes({ ...baseConfig, ...ownConfig });
+        const wbIds = new Set(routes.filter((r) => r.provider === 'workbuddy').map((r) => r.model));
+        const additions = upstreamIds.filter((id) => !wbIds.has(id))
+          .map((model) => ({ provider: 'workbuddy', model }));
+        addedInWrite = additions;
+        allowedWbCount = wbIds.size + additions.length;
+        return {
+          ...baseConfig,
+          ...ownConfig,
+          allowedModels: additions.length > 0 ? [...routes, ...additions] : routes,
+        };
+      });
+    } catch (error) {
+      if (isOverriddenConfigError(error)) {
+        throw new BoardHttpError(409, 'AUTHORIZE_OVERRIDDEN', 'Subagent model selection settings are overridden by a higher layer');
+      }
+      throw new BoardHttpError(500, 'AUTHORIZE_FAILED', 'Failed to authorize WorkBuddy models');
+    }
+
+    return {
+      ok: true,
+      added: addedInWrite,
+      upstreamTotal: upstreamIds.length,
+      allowedTotal: allowedWbCount,
+      changed: addedInWrite.length > 0,
+    };
+  }
+
   return {
     store,
     quota,
@@ -2157,6 +2758,8 @@ export function createBoard(boardOptions = {}) {
     syncCatalog,
     dispose,
     refreshQuota,
+    refreshWorkbuddyModels,
+    authorizeWorkbuddyModels,
     quotaSnapshot,
     promptText: () => {
       let codexActual = null;
@@ -2365,6 +2968,59 @@ function matchesPackageEntry(entry, packageNamesSet, entryIdsSet) {
   if (name) return packageNamesSet.has(name);
   const id = typeof entry.options?.id === 'string' ? entry.options.id.trim() : '';
   return Boolean(entryIdsSet && id && entryIdsSet.has(id));
+}
+
+/**
+ * Locate the single `subagentModelSelection` config row in DSH's configEditor.
+ * `configuration()` supplies detached `inherited`/`override` layers; `entries()`
+ * is the fallback when only the entry list is exposed.
+ */
+function findModelSelectionConfigRow(configEditor) {
+  if (typeof configEditor.configuration === 'function') {
+    const rows = configEditor.configuration();
+    if (Array.isArray(rows)) {
+      for (const row of rows) {
+        if (isObject(row) && isObject(row.entry) && row.entry.options?.name === SUBAGENT_MODEL_SELECTION_ENTRY_NAME) {
+          return row;
+        }
+      }
+    }
+  }
+  if (typeof configEditor.entries === 'function') {
+    const entries = configEditor.entries();
+    if (Array.isArray(entries)) {
+      for (const entry of entries) {
+        if (isObject(entry) && entry.options?.name === SUBAGENT_MODEL_SELECTION_ENTRY_NAME) {
+          return { entry, inherited: {}, override: {} };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function extractAllowedModelRoutes(config) {
+  const raw = isObject(config) ? config.allowedModels : null;
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (!isObject(item) || typeof item.provider !== 'string' || typeof item.model !== 'string') continue;
+    const provider = item.provider.trim();
+    const model = item.model.trim();
+    if (!provider || !model) continue;
+    const key = `${provider}\u0000${model}`;
+    // `allowedRoutes()` rejects repeated routes; never persist duplicates.
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ ...item, provider, model });
+  }
+  return out;
+}
+
+function isOverriddenConfigError(error) {
+  return Boolean(error && typeof error.message === 'string'
+    && /overridden by a home patch or command-line overlay/i.test(error.message));
 }
 
 function collectEntryConfigs(entry) {
@@ -2875,6 +3531,7 @@ export function apply(ctx, config = {}) {
     getCredential: (name) => resolveCredential(ctx, name),
     llm: () => (typeof ctx.get === 'function' ? ctx.get('llm') : undefined),
     subagentModelSelection: () => (typeof ctx.get === 'function' ? ctx.get('subagentModelSelection') : undefined),
+    configEditor: () => (typeof ctx.get === 'function' ? ctx.get('configEditor') : undefined),
     codexEnv: () => resolveCodexEnv(ctx, configOverride, {
       homeDir: codexPatchHomeDir,
       env: codexBaseEnv ?? process.env,
@@ -2895,6 +3552,7 @@ export function apply(ctx, config = {}) {
     if (typeof config.discoverCatalog === 'function') options.discoverCatalog = config.discoverCatalog;
     if (config.llm !== undefined) options.llm = config.llm;
     if (config.subagentModelSelection !== undefined) options.subagentModelSelection = config.subagentModelSelection;
+    if (config.configEditor !== undefined) options.configEditor = config.configEditor;
     if (config.allowedWorkbuddyModels !== undefined) options.allowedWorkbuddyModels = config.allowedWorkbuddyModels;
     if (Number.isFinite(config.discoveryTimeoutMs) && config.discoveryTimeoutMs > 0) {
       options.discoveryTimeoutMs = config.discoveryTimeoutMs;
@@ -2934,6 +3592,10 @@ export function apply(ctx, config = {}) {
     if (typeof config.resolveModelInfo === 'function') options.resolveModelInfo = config.resolveModelInfo;
     if (Number.isFinite(config.opencodeModelInfoTimeoutMs) && config.opencodeModelInfoTimeoutMs > 0) {
       options.opencodeModelInfoTimeoutMs = config.opencodeModelInfoTimeoutMs;
+    }
+    if (typeof config.runWbUpstreamRefresh === 'function') options.runWbUpstreamRefresh = config.runWbUpstreamRefresh;
+    if (Number.isFinite(config.wbUpstreamRefreshTimeoutMs) && config.wbUpstreamRefreshTimeoutMs > 0) {
+      options.wbUpstreamRefreshTimeoutMs = config.wbUpstreamRefreshTimeoutMs;
     }
     if (typeof config.now === 'function') options.now = config.now;
   }
@@ -3084,6 +3746,53 @@ export function apply(ctx, config = {}) {
       const body = await readJsonBody(req, 4 * 1024);
       const quota = await board.refreshQuota(body.provider);
       sendJson(res, 200, { ok: true, quota });
+    }),
+  });
+
+  register({
+    kind: 'exact',
+    path: `${BOARD_ROUTE_PREFIX}/models/refresh`,
+    auth: 'anonymous',
+    handler: withRouteErrors(async (req, res) => {
+      if (rejectNonLocal(req, res)) return;
+      if (!isSameOrigin(req)) return sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN_ORIGIN', message: 'Cross-origin requests are not allowed' } });
+      if (req.method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        return sendJson(res, 405, { ok: false, error: { code: 'METHOD_NOT_ALLOWED', message: 'Use POST' } });
+      }
+      const body = await readJsonBody(req, 4 * 1024);
+      if (body.provider !== 'wb') {
+        return sendJson(res, 400, { ok: false, error: { code: 'INVALID_PROVIDER', message: 'Only provider "wb" is supported' } });
+      }
+      try {
+        sendJson(res, 200, await board.refreshWorkbuddyModels());
+      } catch {
+        sendJson(res, 500, { ok: false, error: { code: 'WB_MODELS_REFRESH_FAILED', message: 'WorkBuddy model refresh failed' } });
+      }
+    }),
+  });
+
+  register({
+    kind: 'exact',
+    path: `${BOARD_ROUTE_PREFIX}/models/authorize`,
+    auth: 'anonymous',
+    handler: withRouteErrors(async (req, res) => {
+      if (rejectNonLocal(req, res)) return;
+      if (!isSameOrigin(req)) return sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN_ORIGIN', message: 'Cross-origin requests are not allowed' } });
+      if (req.method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        return sendJson(res, 405, { ok: false, error: { code: 'METHOD_NOT_ALLOWED', message: 'Use POST' } });
+      }
+      const body = await readJsonBody(req, 4 * 1024);
+      if (body.provider !== 'wb') {
+        return sendJson(res, 400, { ok: false, error: { code: 'INVALID_PROVIDER', message: 'Only provider "wb" is supported' } });
+      }
+      try {
+        sendJson(res, 200, await board.authorizeWorkbuddyModels());
+      } catch (error) {
+        if (error instanceof BoardHttpError) throw error;
+        sendJson(res, 500, { ok: false, error: { code: 'AUTHORIZE_FAILED', message: 'WorkBuddy model authorization failed' } });
+      }
     }),
   });
 }

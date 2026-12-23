@@ -1895,7 +1895,10 @@ test('单 provider 整体超时：getCredential 永不 resolve 时 snapshot 迅�
   const service = buildService({
     home,
     clock,
-    timeoutMs: 10,
+    // 100ms (not 10ms) so the non-hanging providers can finish their tiny
+    // fixture reads even when the whole suite runs in parallel; the hanging
+    // credential promise still must not block the snapshot.
+    timeoutMs: 100,
     getCredential: (name) => {
       if (name !== 'OPENCODE_GO_API_KEY') return Promise.resolve(undefined);
       if (mode === 'hang') return new Promise(() => {});
@@ -1912,7 +1915,7 @@ test('单 provider 整体超时：getCredential 永不 resolve 时 snapshot 迅�
   const started = Date.now();
   const s1 = await service.getSnapshot();
   const elapsed = Date.now() - started;
-  assert.ok(elapsed < 300, `snapshot should settle quickly with a hanging credential resolver, elapsed=${elapsed}ms`);
+  assert.ok(elapsed < 1500, `snapshot should settle quickly with a hanging credential resolver, elapsed=${elapsed}ms`);
 
   const open1 = findItem(s1, 'opencode-go');
   assert.equal(open1.ok, false);

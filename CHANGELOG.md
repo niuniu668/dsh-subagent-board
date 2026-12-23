@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.4.0 (2026-12-23) — 模型目录来源/陈旧徽标、WorkBuddy 模型刷新与「更新即授权」
+
+### 新增功能
+- **四家模型目录来源与新鲜度徽标**：`GET /plugins/subagent-board/state` 的 `options.providers[<id>]` 统一返回 `catalogSource`（`live` / `cache` / `last-good` / `static` / `fallback`）、`catalogUpdatedAt`（ISO 采样时间或 `null`）、`catalogStale`（陈旧布尔标记，15 分钟阈值或回退/静态时为 `true`）与可选脱敏 `catalogError`；`opencode` 保留原 `source` / `updatedAt` / `error` 字段向后兼容。前端在四家 provider 标题旁显示对应徽标（如「实时 · HH:MM」「缓存 · HH:MM」「! 上次结果 · HH:MM」「! 静态目录」「! 降级合并 · HH:MM」），回退/过期使用 warn 色与 `!` 前缀，hover `title` 展示来源说明、采样时间与脱敏错误，与页头/额度卡的额度时间严格分离。
+- **WorkBuddy 模型目录刷新**：新增 `POST /plugins/subagent-board/models/refresh`（`{ provider: "wb" }`，Host 端尽力刷新上游并返回与 `options.providers.wb` 同构的最新目录视图；上游刷新路由需浏览器会话认证时通过 `upstream.browserRoute` 告知前端同源调用，不伪造 cookie）。wb 行新增「更新模型」/`Update models` 按钮；页面可见且 wb `catalogStale === true` 时，90 秒轮询最多每 15 分钟（`WB_MODELS_AUTO_REFRESH_MS`）静默触发一次自动刷新。
+- **手动「更新即授权」**：新增 `POST /plugins/subagent-board/models/authorize`（仅接受 `{ provider: "wb" }`）。手动点击「更新模型」依次执行：`POST /models/refresh` → 可选同源 `upstream.browserRoute`（`browserMethod`/`browserBody`）→ `POST /models/authorize` → `GET /state`。Host 通过 DSH 官方 `configEditor`（`configuration()`/`entries()` + `editRow`）向 `@deepseek-ai/dsh-tool-subagent/model-selection-settings` 的 `allowedModels` 追加当前 `llm.listModels('workbuddy')` 上游真实存在且尚未授权的路由（不先与白名单取交集、只写 `provider: 'workbuddy'`），保留 `enabled`/`defaultModel`/其它字段与其它 provider 路由；无新增不调用 `editRow`。成功显示「已更新 · 授权 N 个新模型 · HH:MM」（N=0 显示「已更新 · 无新模型」）。
+
+### 安全与边界
+- **自动路径绝不授权**：90 秒轮询、`GET /state`（含 `?refresh=1`）、15 分钟静默自动刷新与 `POST /models/refresh` 均不调用 authorize、绝不修改白名单；只有手动点击会授权上游新增模型（可能包含高价模型，UI title 与文档已明示风险）。
+- 两个新路由沿用 `auth: 'anonymous'` + loopback socket/`Host` 校验（`rejectNonLocal`）+ `Origin` 同源校验 + POST 方法闸（405 `Allow: POST`）+ 4KB JSON body 限制；仅接受 `provider: 'wb'`（其它值 400 `INVALID_PROVIDER`）。
+- 授权永不关闭白名单、永不清空 `allowedModels`、永不写入其它 provider；错误路径返回固定脱敏短文案（`501 AUTHORIZE_UNAVAILABLE`、`500 AUTHORIZE_FAILED`、更高层覆盖 `409 AUTHORIZE_OVERRIDDEN`），不回显原始上游错误、token 或响应体；`catalogError` 经 `safeMessage` 脱敏。
+- 手动流程共享 in-flight 守卫与 `AbortController`（多步整体预算 60 秒 `WB_MODELS_REFRESH_TIMEOUT_MS`），纳入面板请求追踪集合，页面隐藏或卸载时中止 refresh、browserRoute、authorize 请求并清理定时器与状态。
+
+### 复核修复与加固（wb Kimi-K3.2-Flash 复核）
+- Host `authorize` 增加 board 内串行队列，避免并发点击/多标签同时通过前置检查后重复调用 `editRow`；`added`/`changed`/`allowedTotal` 改为回报加锁的 `editRow` 回调内实际追加的结果；`extractAllowedModelRoutes` 按 `(provider, model)` 去重，避免既有重复项写回后触发 `allowedRoutes()` 的重复路由拒绝；`configuration()`/`entries()` 同步读取异常映射为脱敏 500。
+- 前端静默自动刷新进行中点击「更新模型」不再被静默吞掉，而是排队一次手动授权刷新并立即显示「更新中…」；旧 run 延迟结束不会清除新 run 的 in-flight 锁；手动/自动共享整体超时预算由 20s 调整为 60s（避免多段同源调用与 Loader reconcile 被 20s 截断后误报失败），超时 abort 使用标准 `AbortError` 并显示本地化「请求超时」。
+- 清理 `buildWorkbuddyProviderFromDiscovered` 重复构建、`agyCliCatalogMeta` 冗余分支；`refreshWorkbuddyModels` 的 `discoverCatalog` 分支兼容 `{ wb }` 扁平结构与 `{ providers: { wb } }`，并尊重 `replaceModels: false`（标为 `fallback`）。`lib/quotas.js` Codex `clientInfo.version` 同步至 `0.4.0`。README/DESIGN 与代码同步。
+
+### 验证
+- `node --check index.js client.js lib/*.js` 与 `git diff --check` 通过。
+- `node --test --test-timeout=15000 test/*.test.mjs`：**197/197 全绿**（v0.3.0 的 166 项增至 197 项：含目录来源徽标、`models/refresh`、`models/authorize` 幂等/并发/去重/守卫/脱敏、前端四段顺序、自动路径不授权、静默中手动点击排队、超时与隐藏/卸载中止等），复核后连跑两次确认稳定。测试全部使用临时 homeDir 与注入 fake，不读写真实用户 profile、不访问外网。尚未做运行中 GUI 的 CUA 截图或对活体 7691 的真实写白名单调用。
+
 ## v0.3.0 (2026-12-22) — OpenCode delegation moved to `dsh-opencode-acp`
 
 ### Changes

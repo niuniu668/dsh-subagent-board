@@ -952,3 +952,96 @@ test('legacy 3-provider POST without base adopts external settings.json drift in
     assert.equal(JSON.parse(readFileSync(opencodeSettingsPath(home), 'utf8')).command, 'C:\\My Tools\\opencode.exe');
   });
 });
+
+test('opencode maps legacy source/updatedAt/error to unified catalogSource/catalogUpdatedAt/catalogStale while preserving legacy fields', async (t) => {
+  let clock = Date.parse('2026-12-23T08:00:00.000Z');
+  let mode = 'cli';
+  const freshIso = '2026-12-23T07:59:00.000Z';
+  const staleIso = '2026-12-23T07:30:00.000Z';
+
+  const board = createBoard({
+    homeDir: tempHome(t),
+    quotaService: quotaStub,
+    now: () => clock,
+    opencodeCatalog: {
+      async getCatalog() {
+        if (mode === 'cli') {
+          return { models: [{ id: 'opencode/dyn-a', label: 'dyn-a' }], updatedAt: freshIso, source: 'cli' };
+        }
+        if (mode === 'cache') {
+          return { models: [{ id: 'opencode/dyn-a', label: 'dyn-a' }], updatedAt: freshIso, source: 'cache' };
+        }
+        if (mode === 'stale-cache') {
+          return { models: [{ id: 'opencode/dyn-a', label: 'dyn-a' }], updatedAt: staleIso, source: 'cache' };
+        }
+        if (mode === 'fallback') {
+          return {
+            models: [{ id: 'opencode/dyn-a', label: 'dyn-a' }],
+            updatedAt: freshIso,
+            source: 'fallback',
+            error: 'cli error Bearer tok_secret',
+          };
+        }
+        throw new Error('hard crash');
+      },
+      invalidate() {},
+    },
+  });
+
+  // cli -> live + legacy preserved
+  const sCli = await board.getState();
+  const ocCli = sCli.options.providers.opencode;
+  assert.equal(ocCli.source, 'cli');
+  assert.equal(ocCli.updatedAt, freshIso);
+  assert.equal(ocCli.catalogSource, 'live');
+  assert.equal(ocCli.catalogUpdatedAt, freshIso);
+  assert.equal(ocCli.catalogStale, false);
+
+  // fresh cache -> cache + stale:false
+  mode = 'cache';
+  const sCache = await board.getState();
+  const ocCache = sCache.options.providers.opencode;
+  assert.equal(ocCache.source, 'cache');
+  assert.equal(ocCache.catalogSource, 'cache');
+  assert.equal(ocCache.catalogUpdatedAt, freshIso);
+  assert.equal(ocCache.catalogStale, false);
+
+  // stale cache (> 15m) -> cache + stale:true
+  mode = 'stale-cache';
+  const sStaleCache = await board.getState();
+  const ocStale = sStaleCache.options.providers.opencode;
+  assert.equal(ocStale.source, 'cache');
+  assert.equal(ocStale.catalogSource, 'cache');
+  assert.equal(ocStale.catalogUpdatedAt, staleIso);
+  assert.equal(ocStale.catalogStale, true);
+
+  // fallback with error -> last-good + stale:true + redacted catalogError + legacy preserved
+  mode = 'fallback';
+  const sFb = await board.getState();
+  const ocFb = sFb.options.providers.opencode;
+  assert.equal(ocFb.source, 'fallback');
+  assert.equal(ocFb.updatedAt, freshIso);
+  assert.equal(ocFb.catalogSource, 'last-good');
+  assert.equal(ocFb.catalogUpdatedAt, freshIso);
+  assert.equal(ocFb.catalogStale, true);
+  assert.match(ocFb.catalogError, /\[redacted\]/);
+  assert.doesNotMatch(ocFb.catalogError, /tok_secret/);
+
+  // Brand new board throwing on first probe -> static + null updatedAt + stale:true + legacy fallback
+  const boardStatic = createBoard({
+    homeDir: tempHome(t),
+    quotaService: quotaStub,
+    now: () => clock,
+    opencodeCatalog: {
+      async getCatalog() { throw new Error('opencode missing'); },
+      invalidate() {},
+    },
+  });
+  const sStatic = await boardStatic.getState();
+  const ocStatic = sStatic.options.providers.opencode;
+  assert.equal(ocStatic.source, 'fallback');
+  assert.equal(ocStatic.catalogSource, 'static');
+  assert.equal(ocStatic.catalogUpdatedAt, null);
+  assert.equal(ocStatic.catalogStale, true);
+  assert.match(ocStatic.catalogError, /opencode missing/);
+});

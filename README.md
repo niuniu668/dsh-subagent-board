@@ -1,11 +1,11 @@
 # Subagent board · 子代理面板
 
-> **English summary:** `@local/dsh-subagent-board` is a zero-dependency [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`^0.3.0-rc.4`) plugin that adds a **Subagents** (`子代理`) tab to `conversation.view` alongside Chat, Trajectory, and Memory. It lets you inspect **OpenCode Go / agy / Codex / WorkBuddy** quotas at a glance, trigger manual `agy` quota sync with source-freshness indicators, and configure live-discovered models and reasoning effort levels for **agy**, **Codex**, **WorkBuddy (`wb`)**, and **OpenCode (`opencode`)** subagents.
+> **English summary:** `@local/dsh-subagent-board` is a zero-dependency [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`^0.3.0-rc.4`) plugin that adds a **Subagents** (`子代理`) tab to `conversation.view` alongside Chat, Trajectory, and Memory. It lets you inspect **OpenCode Go / agy / Codex / WorkBuddy** quotas at a glance, trigger manual `agy` quota sync with source-freshness indicators, refresh the WorkBuddy model catalog on demand (or automatically when stale), and configure live-discovered models and reasoning effort levels for **agy**, **Codex**, **WorkBuddy (`wb`)**, and **OpenCode (`opencode`)** subagents.
 
 `@local/dsh-subagent-board` 是 DeepSeek Harness（DSH `0.3.0-rc.4+`）的 Web / Desktop 插件：在对话页顶部「对话 / 轨迹 / 记忆」标签旁增加「**子代理**」页面（`conversation.view`，`id="subagent-board"`，`order=30`），一屏查看 **OpenCode Go / agy / Codex / WorkBuddy** 四家额度（含 agy 源采样新鲜度提示与手动同步），并支持基于实时模型能力与路由白名单的 **agy / codex / wb / opencode** 子代理模型与推理档位切换。
 
 - **适用版本**：DSH `^0.3.0-rc.4`（兼容 DSH `0.3.0-rc.4+` Desktop / Web profile）
-- **当前版本**：`v0.3.0`（2026-12-22；OpenCode 委派迁移至 `dsh-opencode-acp` / `subagent_opencode`，新增 `lib/opencode-settings.js` 与实时 command/env 探测，详见 [CHANGELOG.md](./CHANGELOG.md)）
+- **当前版本**：`v0.4.0`（2026-12-23；新增四家模型目录来源/新鲜度徽标、WorkBuddy 模型手动/自动刷新与手动「更新即授权」，详见 [CHANGELOG.md](./CHANGELOG.md)）
 - **依赖与构建**：仅使用 Node.js 22+ 内置模块与 DSH 运行时内置 React，无需额外 npm 依赖或构建步骤
 - **挂载位置**：`conversation.view` 会话视图标签页（对话 / 轨迹 / 记忆 / **子代理**）
 
@@ -19,6 +19,9 @@
    - **wb（WorkBuddy）**：将 `llm.listModels('workbuddy')` 与当前允许的 subagent 路由白名单取交集（优先读取 Host `ctx.get('subagentModelSelection')?.allowedRoutes()` 中 `provider === 'workbuddy'` 的路由；若该服务不可用或返回异常形态，则退化为与静态 `CATALOG.providers.wb.models` 的 ID 集合取交集，避免暴露未授权路由），再读取每个允许模型的真实支持档位与默认档位（model 不带 `workbuddy/` 前缀）。
    - **opencode（OpenCode CLI，`dsh-opencode-acp`）**：由 `dsh-opencode-acp` 插件注册 `subagent_opencode` 一次性子代理（只回最终答案，不回过程）。面板通过 `lib/opencode.js` 的 `createOpencodeCatalog`（5 分钟缓存、`opencode models opencode --verbose` 只读探测，支持注入 `opencodeCatalog`/`runOpencode` 离线测试）动态拉取本机模型列表并解析 `limit.context`/`limit.output`；若设置文件存在，用它保存的 `command`/`env` 启动 CLI（Windows 仅 `.cmd/.bat` 走 `cmd.exe`，`.exe` 直启）。CLI 失败或为空时依次回退 `lastGood` 快照与 `lib/catalog.js` 静态兜底（含 10 个模型的 `contextWindow` 兜底）；不读取 `dsh-opencode-acp` 的 `catalog.json`。历史 `acp-opencode` 路由的 `llm.resolveModelInfo` 只在 `llm.listProviders()` 仍报告该路由时才尝试（向后兼容；迁移后不再依赖它）。面板在模型下拉旁只读展示格式化容量（如 `上下文 4M` / `Context 4M`，无值时显示 `上下文未知`），以及 `OPENCODE_MODEL_META` 的「是否海外 / 大陆直连」与「数据收集 / 训练政策」徽标（hover `title` 展示官方说明、核对日期与文档链接）。模型选择直接写入 `~/.dsh/opencode-acp/settings.json`（仅改 `model`，保留其它字段；由浏览器同源 `POST /.dsh-opencode-acp/settings` 热同步），`subagent_opencode` 没有 model/effort 参数；档位由 OpenCode ACP 会话托管（面板只读禁用并显示「由 ACP 托管」/「Managed by ACP」）。不阻塞 `GET /state` 或影响其余三家。
    - 客户端按当前选中模型动态渲染合法档位并自动适配默认值；若磁盘偏好中的模型或档位不再合法（例如受限模型仅支持 `high`），Host 会自动迁移为合法值并落盘。若实时发现超时（2s）或不可用，优先降级到进程内最近一次成功的实时能力快照（仍按最新允许集合过滤），其次回退静态目录。
+   - **模型目录来源与新鲜度徽标**：`GET /plugins/subagent-board/state` 的 `options.providers[<id>]` 对四家统一暴露 `catalogSource`（`live` / `cache` / `last-good` / `static` / `fallback`）、`catalogUpdatedAt`（ISO 采样时间或 `null`）、`catalogStale`（布尔）及可选脱敏 `catalogError`（`opencode` 同时保留既有 `source`/`updatedAt`/`error` 字段以向后兼容）。UI 在每行 provider 标题旁渲染对应徽标（如「实时 · HH:MM」「缓存 · HH:MM」「! 上次结果 · HH:MM」「! 静态目录」「! 降级合并 · HH:MM」），过期或回退使用 warn 色并加 `!` 前缀，hover `title` 说明来源与含义；页头与额度卡仍仅显示各自的额度采样时间，不会与模型目录时间混淆。
+   - 注意：`opencode` 自动刷新仍执行 `opencode models opencode --verbose`（不带 `--refresh`，仅读本地 CLI 缓存）；`codex` 在 DSH `llm` 未注册时标为 `static`，注册但以 `replaceModels: false` 合并时如实标为 `fallback`（`catalogStale: true`）。
+   - **wb 模型目录手动/自动刷新**：WorkBuddy 上游模型目录由 `dsh-connect-workbuddy` 缓存（默认 5 分钟轮询），新增/下线模型可能滞后。wb 行提供「更新模型」/`Update models` 按钮：点击后依次同源 `POST /plugins/subagent-board/models/refresh`（`{ "provider": "wb" }`）、若响应携带 `upstream.browserRoute` 则按其 `browserMethod`（必要时带 `browserBody`）同源调用、再 `POST /plugins/subagent-board/models/authorize`（`{ "provider": "wb" }`）把上游新增模型加入子代理白名单，最后重新 `GET /state` 取得最新列表。成功显示「已更新 · 授权 N 个新模型 · HH:MM」（N 来自 authorize 的 `added.length`；N=0 显示「已更新 · 无新模型」）；任一步失败或超时（多段整体预算 60 秒）保留旧列表、显示可读错误并允许重试，绝不假报成功。页面可见且 wb `catalogStale === true` 时，90 秒轮询最多每 15 分钟静默自动触发一次刷新（失败不打扰；若静默刷新进行中用户点击手动按钮，会排队在静默结束后执行一次手动刷新）。⚠️ **风险提示：只有手动点击会授权上游新增模型（可能包含高价模型）；自动刷新只更新目录，绝不修改白名单。**
 3. **四家额度卡片与 agy 同步/新鲜度提示**：
    - 显示各窗口进度条、百分比和重置时间；agy 支持多账号分行显示、源采样时间（「数据截至」）及过期预警（未知时间、采样超过 75 分钟或窗口已到重置点）；WorkBuddy 显示积分余额。
    - **手动同步 agy 额度**：在已授权的 DSH 会话中点击账号旁的「同步 agy 额度」，浏览器同源调用 `POST /plugins/agy-link/pool/refresh-quota` 并轮询刷新账号池（33 秒上限），确认同组采样时间推进后更新卡片。
@@ -108,11 +111,13 @@ OpenCode 行在模型下拉与上下文徽标旁额外显示两个简短只读�
 
 ### Host HTTP 路由与并发保护
 
-三个路由使用 `auth: 'anonymous'` 并强制严格本地回环校验（socket 须为 `127.0.0.1` / `::1`，`Host` 须为 `localhost` / `127.0.0.1` / `[::1]`，POST 还校验 `Origin` 与 `Host` 同源）：
+五个路由使用 `auth: 'anonymous'` 并强制严格本地回环校验（socket 须为 `127.0.0.1` / `::1`，`Host` 须为 `localhost` / `127.0.0.1` / `[::1]`，POST 还校验 `Origin` 与 `Host` 同源）：
 
 - `GET /plugins/subagent-board/state[?refresh=1]` → `{ ok, prefs, options, quota, codex, opencode, meta }`
 - `POST /plugins/subagent-board/prefs`（`{ prefs, base? }`）→ 校验与并发基线检查（冲突返回 `409 PREFS_CONFLICT` / `CODEX_CONFIG_CONFLICT` / `OPENCODE_SETTINGS_CONFLICT`；settings 损坏返回 `500 OPENCODE_SETTINGS_UNREADABLE`），串行保存并在需要时原子更新 `~/.codex/config.toml` 与 `~/.dsh/opencode-acp/settings.json`；任一步失败会回滚已写入的另一个文件，或返回明确错误码与备份路径。
 - `POST /plugins/subagent-board/refresh`（`{}` 或 `{ provider }`）→ `{ ok, quota }`
+- `POST /plugins/subagent-board/models/refresh`（`{ provider: 'wb' }`）→ `{ ok, provider, upstream? }`：尽力刷新上游 WorkBuddy 模型目录后返回最新 wb 模型视图；需要浏览器认证时在 `upstream.browserRoute`（可含 `browserMethod`/`browserBody`）给出同源刷新路径，其它 provider 返回 `400 INVALID_PROVIDER`。
+- `POST /plugins/subagent-board/models/authorize`（`{ provider: 'wb' }`）→ `{ ok, added, upstreamTotal, allowedTotal, changed }`：仅由手动「更新模型」触发，把上游真实存在但白名单缺失的 WorkBuddy 模型经 DSH `configEditor` 追加到子代理白名单（幂等，无新增时不写文件）。`configEditor` 不可用返回 `501 AUTHORIZE_UNAVAILABLE`，读写失败返回 `500 AUTHORIZE_FAILED`。**自动刷新/轮询不会调用此路由。**
 
 数据文件位置：
 - 偏好文件：`~/.dsh/subagent-board/prefs.json`
@@ -126,7 +131,7 @@ OpenCode 行在模型下拉与上下文徽标旁额外显示两个简短只读�
 - 面板只负责把 OpenCode 模型偏好写入 `dsh-opencode-acp` 的 settings；OpenCode 的思考档位、工具/权限与运行历史由 `dsh-opencode-acp` 托管（它只回传最终答案）。若 `dsh-opencode-acp` 未安装/未启用，或 command 路径不可用，面板仍可显示模型目录但委派可能失败；需先配置好该插件。
 - 若本机 `dsh-agy-link` 的 `agy_ask` 桥本身不可用或模型目录不匹配，面板仅传递用户选定的参数，无法修复外部桥插件自身错误；`codex` 与 `wb` 不受影响。
 - 当前版本不含「近 N 次委派历史」。
-- **验证边界说明**：已通过 166 项离线单测/集成测试（含新增 `lib/opencode-settings.js`、`subagent_opencode` 提示词、verbose/静态上下文、热同步/冲突/回滚等）与本地 Host 路由 / 真实 `subagent_opencode` 冒烟验证；尚未使用 CUA 对运行中的 DSH Desktop GUI 窗口进行真实界面截图采集，页面实际视觉渲染需以本地运行结果为准。
+- **验证边界说明**：已通过 197 项离线单测/集成测试（含模型目录来源/采样时间/陈旧徽标、wb 模型刷新与授权幂等/并发/去重/守卫/脱敏、自动路径不授权、`lib/opencode-settings.js`、`subagent_opencode` 提示词、verbose/静态上下文、热同步/冲突/回滚等）与本地 Host 路由 / 真实 `subagent_opencode` 冒烟验证；尚未使用 CUA 对运行中的 DSH Desktop GUI 窗口进行真实界面截图采集，页面实际视觉渲染需以本地运行结果为准。
 
 ## 开发与测试
 
@@ -154,7 +159,7 @@ dsh-subagent-board/
   lib/quotas.js                      四家额度 adapter + 60s 缓存 + 降级
   locale/en.json / locale/zh.json    插件管理元数据
   icon.svg                           原创图标
-  test/*.test.mjs                    166 项单测与 Host 路由集成测试
+  test/*.test.mjs                    197 项单测与 Host 路由集成测试
   docs/DESIGN.md                     设计与实现说明
 ```
 
